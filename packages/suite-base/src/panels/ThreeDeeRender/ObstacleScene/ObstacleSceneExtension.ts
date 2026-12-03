@@ -86,6 +86,33 @@ function applyPose(object: THREE.Object3D, pose: ScenePose): void {
   object.scale.set(1, 1, 1);
 }
 
+function posesEqual(a: ScenePose | undefined, b: ScenePose): boolean {
+  if (a == undefined) {
+    return false;
+  }
+  return (
+    a.position[0] === b.position[0] &&
+    a.position[1] === b.position[1] &&
+    a.position[2] === b.position[2] &&
+    a.orientation[0] === b.orientation[0] &&
+    a.orientation[1] === b.orientation[1] &&
+    a.orientation[2] === b.orientation[2] &&
+    a.orientation[3] === b.orientation[3]
+  );
+}
+
+function clonePose(pose: ScenePose): ScenePose {
+  return {
+    position: [pose.position[0], pose.position[1], pose.position[2]],
+    orientation: [
+      pose.orientation[0],
+      pose.orientation[1],
+      pose.orientation[2],
+      pose.orientation[3],
+    ],
+  };
+}
+
 function disposeVisuals(root: THREE.Object3D): void {
   root.traverse((object) => {
     if (
@@ -146,6 +173,9 @@ export class ObstacleSceneExtension extends SceneExtension {
   #committing: { obstacleId: string } | undefined;
   #suppressClick = false;
   #lastState: { epoch: string; revision: number; poses: Map<string, ScenePose> } | undefined;
+  #lastAppliedEffectivePoses = new Map<string, ScenePose>();
+  #lastDraftPlacement: SceneObstacle | undefined;
+  #obstacleModelById = new Map<string, string | undefined>();
   #transform: TransformState = {
     mode: "translate",
     local: false,
@@ -268,9 +298,43 @@ export class ObstacleSceneExtension extends SceneExtension {
       revision: envelope.revision,
       poses,
     };
-    this.#applyRuntimePoses();
-    this.renderer.queueAnimationFrame();
+    const changed = this.#applyRuntimePoses();
+    if (changed) {
+      if (typeof this.renderer.queueThrottledAnimationFrame === "function") {
+        this.renderer.queueThrottledAnimationFrame();
+      } else {
+        this.renderer.queueAnimationFrame();
+      }
+    }
   };
+
+  /** Update obstacle visual color/opacity overrides in-place without recreating the WebGL Renderer. */
+  public updateAppearance(
+    color: readonly [number, number, number, number] | undefined,
+    opacity: number | undefined,
+  ): void {
+    const nextColor = sceneColorOverride(color);
+    const nextOpacity =
+      typeof opacity === "number" && opacity >= 0 && opacity <= 1 ? opacity : undefined;
+    if (_.isEqual(this.#colorOverride, nextColor) && this.#opacityOverride === nextOpacity) {
+      return;
+    }
+    this.#colorOverride = nextColor;
+    this.#opacityOverride = nextOpacity;
+    if (!this.#accepted) {
+      return;
+    }
+    if (this.#drag) {
+      this.cancelPreview();
+    }
+    const envelope = this.#accepted;
+    this.#clearGeometry();
+    this.#rebuildAllFromEnvelope(envelope);
+    this.#applyRuntimePoses();
+    this.#syncPlacement();
+    this.#attach();
+    this.renderer.queueAnimationFrame();
+  }
 
   /**
    * One part mesh. The image pane gets the trimmed glass overlay with facet
@@ -331,23 +395,12 @@ export class ObstacleSceneExtension extends SceneExtension {
       this.cancelPreview();
       this.#committing = undefined;
       this.#setTransform({ preview: undefined, scaleFactor: undefined });
-      this.#clearGeometry();
-      this.renderer.addCoordinateFrame(envelope.document.frame);
-      if (envelope.compiled) {
-        this.#geometryTable = new SceneGeometryTable(envelope.compiled.geometries);
+      if (this.#canIncrementalDiff(this.#accepted, envelope)) {
+        this.#diffEnvelopeObstacles(envelope);
+      } else {
+        this.#clearGeometry();
+        this.#rebuildAllFromEnvelope(envelope);
       }
-      const compiledById = new Map(
-        (envelope.compiled?.obstacles ?? []).map((item) => [item.id, item.model]),
-      );
-      for (const obstacle of envelope.document.obstacles) {
-        const modelId = compiledById.get(obstacle.id);
-        if (envelope.compiled && modelId != undefined) {
-          this.#renderCompiledInstance(envelope, obstacle, modelId);
-        } else {
-          this.#holdUnrenderedModel(obstacle);
-        }
-      }
-      this.#renderGround(envelope);
     }
     this.#accepted = envelope;
     if (
@@ -372,11 +425,92 @@ export class ObstacleSceneExtension extends SceneExtension {
     this.renderer.queueAnimationFrame();
   };
 
-  #applyRuntimePoses(): void {
-    const envelope = this.session?.getSnapshot().envelope;
-    if (!envelope) {
+  #rebuildAllFromEnvelope(envelope: SceneEnvelope): void {
+    this.renderer.addCoordinateFrame(envelope.document.frame);
+    if (envelope.compiled) {
+      this.#geometryTable = new SceneGeometryTable(envelope.compiled.geometries);
+    }
+    const compiledById = new Map(
+      (envelope.compiled?.obstacles ?? []).map((item) => [item.id, item.model]),
+    );
+    for (const obstacle of envelope.document.obstacles) {
+      const modelId = compiledById.get(obstacle.id);
+      this.#obstacleModelById.set(obstacle.id, modelId);
+      if (envelope.compiled && modelId != undefined) {
+        this.#renderCompiledInstance(envelope, obstacle, modelId);
+      } else {
+        this.#holdUnrenderedModel(obstacle);
+      }
+    }
+    this.#renderGround(envelope);
+  }
+
+  #canIncrementalDiff(previous: SceneEnvelope | undefined, next: SceneEnvelope): boolean {
+    if (!previous?.compiled || !next.compiled || !this.#geometryTable) {
+      return false;
+    }
+    return (
+      previous.epoch === next.epoch &&
+      previous.document.frame === next.document.frame &&
+      previous.compiled.frame === next.compiled.frame &&
+      _.isEqual(previous.compiled.ground, next.compiled.ground) &&
+      _.isEqual(previous.compiled.geometries, next.compiled.geometries) &&
+      _.isEqual(previous.compiled.models, next.compiled.models)
+    );
+  }
+
+  #removeObstacleGroup(id: string): void {
+    const existing = this.#groups.get(id);
+    if (!existing) {
       return;
     }
+    if (this.#controls.object && (this.#controls.object === existing || existing.getObjectById(this.#controls.object.id) != undefined)) {
+      this.#controls.detach();
+    }
+    this.#meshes = this.#meshes.filter((mesh) => mesh.userData.obstacleId !== id);
+    this.#frame.remove(existing);
+    disposeVisuals(existing);
+    this.#groups.delete(id);
+    this.#obstacleModelById.delete(id);
+    this.#lastAppliedEffectivePoses.delete(id);
+  }
+
+  #diffEnvelopeObstacles(envelope: SceneEnvelope): void {
+    const compiledById = new Map(
+      (envelope.compiled?.obstacles ?? []).map((item) => [item.id, item.model]),
+    );
+    const nextIds = new Set(envelope.document.obstacles.map((obstacle) => obstacle.id));
+    for (const existingId of [...this.#groups.keys()]) {
+      if (!nextIds.has(existingId)) {
+        this.#removeObstacleGroup(existingId);
+      }
+    }
+    for (const obstacle of envelope.document.obstacles) {
+      const nextModelId = compiledById.get(obstacle.id);
+      const prevModelId = this.#obstacleModelById.get(obstacle.id);
+      const existingGroup = this.#groups.get(obstacle.id);
+      if (existingGroup && prevModelId === nextModelId) {
+        // Same compiled model: only update pose without rebuilding geometry or touching siblings.
+        applyPose(existingGroup, obstacle.pose);
+        this.#lastAppliedEffectivePoses.set(obstacle.id, clonePose(obstacle.pose));
+        continue;
+      }
+      this.#removeObstacleGroup(obstacle.id);
+      this.#obstacleModelById.set(obstacle.id, nextModelId);
+      if (envelope.compiled && nextModelId != undefined) {
+        this.#renderCompiledInstance(envelope, obstacle, nextModelId);
+      } else {
+        this.#holdUnrenderedModel(obstacle);
+      }
+    }
+  }
+
+  #applyRuntimePoses(): boolean {
+    const envelope = this.session?.getSnapshot().envelope;
+    if (!envelope) {
+      return false;
+    }
+    let changed = false;
     for (const obstacle of envelope.document.obstacles) {
       if (
         this.#drag?.selection.obstacleId === obstacle.id ||
@@ -391,9 +525,16 @@ export class ObstacleSceneExtension extends SceneExtension {
           this.#lastState.revision === envelope.revision
             ? this.#lastState.poses.get(obstacle.id)
             : undefined;
-        applyPose(group, runtimePose ?? obstacle.pose);
+        const effectivePose = runtimePose ?? obstacle.pose;
+        if (posesEqual(this.#lastAppliedEffectivePoses.get(obstacle.id), effectivePose)) {
+          continue;
+        }
+        applyPose(group, effectivePose);
+        this.#lastAppliedEffectivePoses.set(obstacle.id, clonePose(effectivePose));
+        changed = true;
       }
     }
+    return changed;
   }
 
   #isDraftDrag(): boolean {
@@ -401,6 +542,7 @@ export class ObstacleSceneExtension extends SceneExtension {
   }
 
   #clearDraft(): void {
+    this.#lastDraftPlacement = undefined;
     if (!this.#draftGroup) {
       return;
     }
@@ -414,7 +556,6 @@ export class ObstacleSceneExtension extends SceneExtension {
   }
 
   #syncPlacement(): void {
-    this.#clearDraft();
     const state = this.session?.getSnapshot();
     const placement = state?.placement;
     if (
@@ -424,11 +565,18 @@ export class ObstacleSceneExtension extends SceneExtension {
       !state.authorized ||
       state.envelope == undefined
     ) {
+      this.#clearDraft();
       return;
     }
     if (!isInlineObstacle(placement)) {
+      this.#clearDraft();
       return;
     }
+    if (this.#draftGroup && _.isEqual(this.#lastDraftPlacement, placement)) {
+      return;
+    }
+    this.#clearDraft();
+    this.#lastDraftPlacement = _.cloneDeep(placement);
     const group = new THREE.Group();
     group.name = SCENE_DRAFT_ID;
     applyPose(group, placement.pose);
@@ -821,6 +969,7 @@ export class ObstacleSceneExtension extends SceneExtension {
     if (this.#draftGroup && placement) {
       applyPose(this.#draftGroup, placement.pose);
     }
+    this.#lastAppliedEffectivePoses.clear();
     this.#applyRuntimePoses();
     this.renderer.queueAnimationFrame();
   }
@@ -925,6 +1074,8 @@ export class ObstacleSceneExtension extends SceneExtension {
     this.#modelPlanes.clear();
     this.#meshes = [];
     this.#groups.clear();
+    this.#obstacleModelById.clear();
+    this.#lastAppliedEffectivePoses.clear();
     this.#frame.clear();
   }
 

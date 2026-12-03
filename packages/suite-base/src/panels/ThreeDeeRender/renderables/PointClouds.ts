@@ -72,7 +72,7 @@ type PointCloudFieldReaders = {
  */
 type PointCloudFastPath =
   | { colorMode: "flat"; xyzOffset: number }
-  | { colorMode: "rgb" | "rgba"; xyzOffset: number; colorOffset: number };
+  | { colorMode: "rgb" | "rgba" | "colormap" | "gradient"; xyzOffset: number; colorOffset: number };
 
 type LayerSettingsPointClouds = LayerSettingsPointExtension & {
   stixelsEnabled: boolean;
@@ -810,10 +810,10 @@ export class PointCloudHistoryRenderable extends Renderable<PointCloudHistoryUse
         colorConverter(tempColor, 0);
       }
       const colorWord =
-        Math.round(tempColor.r * 255) |
-        (Math.round(tempColor.g * 255) << 8) |
-        (Math.round(tempColor.b * 255) << 16) |
-        (Math.round(tempColor.a * 255) << 24);
+        (Math.round(tempColor.r * 255) & 0xff) |
+        ((Math.round(tempColor.g * 255) & 0xff) << 8) |
+        ((Math.round(tempColor.b * 255) & 0xff) << 16) |
+        ((Math.round(tempColor.a * 255) & 0xff) << 24);
       colorWords.fill(colorWord);
       if (settings.stixelsEnabled) {
         const stixelColors = stixelColorAttribute.array as Uint8Array;
@@ -825,13 +825,52 @@ export class PointCloudHistoryRenderable extends Renderable<PointCloudHistoryUse
     }
 
     const colorFloat = fastPath.colorOffset >>> 2;
-    const packedWords = new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2);
-    // "rgb" mode replaces the message alpha with the explicit alpha setting
-    const explicitAlphaBits = Math.round(settings.explicitAlpha * 255) << 24;
     const stixelColors = stixelColorAttribute.array as Uint8Array;
     const stixelWords = settings.stixelsEnabled
       ? new Uint32Array(stixelColors.buffer, stixelColors.byteOffset, pointCount * 2)
       : undefined;
+
+    if (fastPath.colorMode === "colormap" || fastPath.colorMode === "gradient") {
+      const floats = new Float32Array(data.buffer, data.byteOffset, data.byteLength >>> 2);
+      let minColorValue = settings.minValue ?? Number.POSITIVE_INFINITY;
+      let maxColorValue = settings.maxValue ?? Number.NEGATIVE_INFINITY;
+      if (settings.minValue == undefined || settings.maxValue == undefined) {
+        for (let i = 0, src = colorFloat; i < pointCount; i++, src += strideFloats) {
+          const val = floats[src]!;
+          if (val < minColorValue || Number.isNaN(val)) {
+            minColorValue = val;
+          }
+          if (val > maxColorValue || Number.isNaN(val)) {
+            maxColorValue = val;
+          }
+        }
+        minColorValue = settings.minValue ?? minColorValue;
+        maxColorValue = settings.maxValue ?? maxColorValue;
+      }
+      const colorConverter = getColorConverter(
+        settings as LayerSettingsPointClouds & { colorMode: "colormap" | "gradient" },
+        minColorValue,
+        maxColorValue,
+      );
+      for (let i = 0, src = colorFloat; i < pointCount; i++, src += strideFloats) {
+        colorConverter(tempColor, floats[src]!);
+        const colorWord =
+          (Math.round(tempColor.r * 255) & 0xff) |
+          ((Math.round(tempColor.g * 255) & 0xff) << 8) |
+          ((Math.round(tempColor.b * 255) & 0xff) << 16) |
+          ((Math.round(tempColor.a * 255) & 0xff) << 24);
+        colorWords[i] = colorWord;
+        if (stixelWords) {
+          stixelWords[i * 2] = colorWord;
+          stixelWords[i * 2 + 1] = colorWord;
+        }
+      }
+      return;
+    }
+
+    const packedWords = new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2);
+    // "rgb" mode replaces the message alpha with the explicit alpha setting
+    const explicitAlphaBits = Math.round(settings.explicitAlpha * 255) << 24;
     for (let i = 0, src = colorFloat; i < pointCount; i++, src += strideFloats) {
       const packed = packedWords[src]!;
       // Same bytes as getColorBgra() + setXYZW(): packed is 0xAARRGGBB, attribute bytes are r,g,b,a
@@ -852,6 +891,7 @@ export class PointCloudHistoryRenderable extends Renderable<PointCloudHistoryUse
 export class PointClouds extends SceneExtension<PointCloudHistoryRenderable> {
   public static extensionId = "foxglove.PointClouds";
   #fieldsByTopic = new Map<string, string[]>();
+  #fieldSignatureByTopic = new Map<string, string>();
 
   public constructor(renderer: IRenderer, name: string = PointClouds.extensionId) {
     super(name, renderer);
@@ -1019,18 +1059,23 @@ export class PointClouds extends SceneExtension<PointCloudHistoryRenderable> {
     originalMessage: RosObject,
     frameId: string,
   ): void {
-    // Update the mapping of topic to point cloud field names if necessary
+    // Update the mapping of topic to point cloud field names if any supported field layout changed
     let fields = this.#fieldsByTopic.get(topic);
-    // filter count to compare only supported fields
-    const numSupportedFields = pointCloud.fields.reduce((numSupported, field) => {
-      return numSupported + (isSupportedField(field) ? 1 : 0);
-    }, 0);
+    let signature = "";
+    for (const field of pointCloud.fields) {
+      if (isSupportedField(field)) {
+        const datatype = "datatype" in field ? field.datatype : field.type;
+        const count = "count" in field ? field.count : 1;
+        signature += `${field.name}:${datatype}:${field.offset}:${count};`;
+      }
+    }
     let fieldsForTopicUpdated = false;
-    if (fields?.length !== numSupportedFields) {
+    if (fields == undefined || this.#fieldSignatureByTopic.get(topic) !== signature) {
       // Omit fields with count != 1 (only applies to ros pointclouds)
       // can't use filterMap here because of incompatible types
       fields = pointCloud.fields.filter(isSupportedField).map((field) => field.name);
       this.#fieldsByTopic.set(topic, fields);
+      this.#fieldSignatureByTopic.set(topic, signature);
       fieldsForTopicUpdated = true;
       this.updateSettingsTree();
     }
@@ -1140,11 +1185,12 @@ function zeroReader(): number {
  * - x/y/z are all present as float32 fields at contiguous offsets (y = x + 4, z = x + 8), so
  *   positions decode bit-identically (including NaN) without per-point DataView.getFloat32
  * - the point stride and data buffer are 4-byte aligned so Float32Array/Uint32Array views work
- * - color mode is "flat" (constant color, converted once), or packed "rgb"/"rgba" whose color
+ * - color mode is "flat" (constant color, converted once), packed "rgb"/"rgba" whose color
  *   field resolves to the UINT32 reader at a 4-byte-aligned offset (including fields forced to
- *   UINT32 because their byte width is >= 4, mirroring #getPointCloudFieldReaders)
+ *   UINT32 because their byte width is >= 4, mirroring #getPointCloudFieldReaders), or
+ *   "colormap"/"gradient" whose color field is a 4-byte-aligned float32 within the point stride
  * - the color field is not the computed "distance" field
- * Everything else (gradient/colormap min/max pre-pass, rgba-fields, non-float32 or scattered
+ * Everything else (non-float32 colormap/gradient, rgba-fields, non-float32 or scattered
  * x/y/z, unaligned packed colors) falls through to the per-point reader loop unchanged.
  */
 function getPointCloudFastPath(
@@ -1154,7 +1200,11 @@ function getPointCloudFastPath(
   const colorMode = settings.colorMode;
   if (
     settings.colorFieldComputed === "distance" ||
-    (colorMode !== "flat" && colorMode !== "rgb" && colorMode !== "rgba")
+    (colorMode !== "flat" &&
+      colorMode !== "rgb" &&
+      colorMode !== "rgba" &&
+      colorMode !== "colormap" &&
+      colorMode !== "gradient")
   ) {
     return undefined;
   }
@@ -1196,7 +1246,12 @@ function getPointCloudFastPath(
     return undefined;
   }
   const xyzOffset = xField.offset;
-  if ((xyzOffset & 3) !== 0 || yField.offset !== xyzOffset + 4 || zField.offset !== xyzOffset + 8) {
+  if (
+    (xyzOffset & 3) !== 0 ||
+    xyzOffset + 12 > stride ||
+    yField.offset !== xyzOffset + 4 ||
+    zField.offset !== xyzOffset + 8
+  ) {
     return undefined;
   }
 
@@ -1208,6 +1263,16 @@ function getPointCloudFastPath(
     return undefined;
   }
   const colorType = pointFieldType(colorField);
+  if (colorMode === "colormap" || colorMode === "gradient") {
+    if (
+      colorType !== PointFieldType.FLOAT32 ||
+      (colorField.offset & 3) !== 0 ||
+      colorField.offset + 4 > stride
+    ) {
+      return undefined;
+    }
+    return { colorMode, xyzOffset, colorOffset: colorField.offset };
+  }
   // Mirror #getPointCloudFieldReaders: packed rgb/rgba fields with byte width >= 4 are forced to UINT32
   const effectiveColorType = pointFieldWidth(colorType) >= 4 ? PointFieldType.UINT32 : colorType;
   if (

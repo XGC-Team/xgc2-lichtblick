@@ -5,11 +5,13 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import * as _ from "lodash-es";
-
 import { LayoutData } from "@lichtblick/suite-base/context/CurrentLayoutContext/actions";
+import { equalJsonValues } from "@lichtblick/suite-base/util/equalJsonValues";
 
 /** Compare the JSON document, including new camera/panel fields and omitting unset preferences. */
 export function isLayoutEqual(baseline: LayoutData, current: LayoutData): boolean {
-  return _.isEqual(JSON.parse(JSON.stringify(baseline)!), JSON.parse(JSON.stringify(current)!));
+  return (
+    baseline === current ||
+    equalJsonValues(JSON.parse(JSON.stringify(baseline)!), JSON.parse(JSON.stringify(current)!))
+  );
 }

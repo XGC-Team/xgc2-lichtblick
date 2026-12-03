@@ -304,9 +304,14 @@ export class Urdfs extends SceneExtension<UrdfRenderable> {
   /** The currently selected robot, if any; its static links render per-link. */
   #selectedUrdf: UrdfRenderable | undefined;
   /**
-   * Parsed LOD tier models shared across robots, keyed
-   * `tier:<tierUrdfUrl>:<framePrefix>`; an explicitly tiered source model is
-   * stored under its own tier key, so swapping back never refetches.
+   * Layer 1: immutable unprefixed URDF template cache keyed strictly by tierUrl.
+   * Shared safely across all robots of the same model so XML fetching & parsing
+   * execute ONCE per tier URL rather than once per robot.
+   */
+  #unprefixedTierCache = new Map<string, Promise<{ robot: UrdfRobot; radius: number }>>();
+  /**
+   * Layer 2: per-(tierUrl, framePrefix) bound models derived cheaply from Layer 1
+   * without mutating the shared unprefixed template (zero cross-robot transform aliasing).
    */
   #tierModelCache = new Map<string, Promise<CachedTierModel>>();
 
@@ -358,6 +363,7 @@ export class Urdfs extends SceneExtension<UrdfRenderable> {
 
   public override dispose(): void {
     this.instancePool.dispose();
+    this.#unprefixedTierCache.clear();
     this.#tierModelCache.clear();
     super.dispose();
   }
@@ -2140,22 +2146,37 @@ export class Urdfs extends SceneExtension<UrdfRenderable> {
   }
 
   /**
-   * Fetch and parse a tier model, deduplicated through #tierModelCache so
-   * same-model robots and repeated crossings share one fetch+parse. Failures
-   * evict themselves so a later explicit request retries.
+   * Fetch and parse an immutable unprefixed tier template once per tierUrl, then
+   * derive each robot's isolated prefixed ParsedUrdf via pure bindUrdfFramePrefix.
+   * Failures evict themselves from both layers so a later explicit request retries.
    */
+  async #unprefixedTierModel(tierUrl: string): Promise<{ robot: UrdfRobot; radius: number }> {
+    let promise = this.#unprefixedTierCache.get(tierUrl);
+    if (!promise) {
+      promise = (async (): Promise<{ robot: UrdfRobot; radius: number }> => {
+        const asset = await this.renderer.fetchAsset(tierUrl, { referenceUrl: tierUrl });
+        const text = this.#textDecoder.decode(asset.data);
+        log.debug(`Parsing ${text.length} byte URDF`);
+        const robot = await parseRobot(text, async (uri) => await this.#getFileFetch(uri, tierUrl));
+        return { robot, radius: urdfModelBoundingRadius(robot) };
+      })();
+      this.#unprefixedTierCache.set(tierUrl, promise);
+      promise.catch(() => {
+        if (this.#unprefixedTierCache.get(tierUrl) === promise) {
+          this.#unprefixedTierCache.delete(tierUrl);
+        }
+      });
+    }
+    return await promise;
+  }
+
   async #tierModel(key: string, tierUrl: string, framePrefix: string): Promise<CachedTierModel> {
     let promise = this.#tierModelCache.get(key);
     if (!promise) {
       promise = (async (): Promise<CachedTierModel> => {
-        const asset = await this.renderer.fetchAsset(tierUrl, { referenceUrl: tierUrl });
-        const text = this.#textDecoder.decode(asset.data);
-        const parsed = await parseUrdf(
-          text,
-          async (uri) => await this.#getFileFetch(uri, tierUrl),
-          framePrefix,
-        );
-        return { parsed, baseUrl: tierUrl, radius: urdfModelBoundingRadius(parsed.robot) };
+        const { robot, radius } = await this.#unprefixedTierModel(tierUrl);
+        const parsed = bindUrdfFramePrefix(robot, framePrefix);
+        return { parsed, baseUrl: tierUrl, radius };
       })();
       this.#tierModelCache.set(key, promise);
       promise.catch(() => {
@@ -2220,50 +2241,56 @@ export class Urdfs extends SceneExtension<UrdfRenderable> {
   }
 }
 
+function bindUrdfFramePrefix(baseRobot: UrdfRobot, framePrefix?: string): ParsedUrdf {
+  const applyFramePrefix = (name: string) => `${framePrefix}${name}`;
+  const robot: UrdfRobot = framePrefix
+    ? {
+        ...baseRobot,
+        links: new Map(
+          [...baseRobot.links].map(([name, link]) => [
+            applyFramePrefix(name),
+            { ...link, name: applyFramePrefix(link.name) },
+          ]),
+        ),
+        joints: new Map(
+          [...baseRobot.joints].map(([name, joint]) => [
+            name,
+            {
+              ...joint,
+              parent: applyFramePrefix(joint.parent),
+              child: applyFramePrefix(joint.child),
+            },
+          ]),
+        ),
+      }
+    : baseRobot;
+
+  const frames = Array.from(robot.links.values(), (link) => link.name);
+  const transforms = Array.from(robot.joints.values(), (joint) => {
+    const translation = joint.origin.xyz;
+    const rotation = eulerToQuaternion(joint.origin.rpy);
+    const transform: TransformData = {
+      parent: joint.parent,
+      child: joint.child,
+      translation,
+      rotation,
+      joint,
+    };
+    return transform;
+  });
+
+  return { robot, frames, transforms };
+}
+
 async function parseUrdf(
   text: string,
   getFileContents: (url: string) => Promise<string>,
   framePrefix?: string,
 ): Promise<ParsedUrdf> {
-  const applyFramePrefix = (name: string) => `${framePrefix}${name}`;
   try {
     log.debug(`Parsing ${text.length} byte URDF`);
     const robot = await parseRobot(text, getFileContents);
-
-    if (framePrefix) {
-      robot.links = new Map(
-        [...robot.links].map(([name, link]) => [
-          applyFramePrefix(name),
-          { ...link, name: applyFramePrefix(link.name) },
-        ]),
-      );
-      robot.joints = new Map(
-        [...robot.joints].map(([name, joint]) => [
-          name,
-          {
-            ...joint,
-            parent: applyFramePrefix(joint.parent),
-            child: applyFramePrefix(joint.child),
-          },
-        ]),
-      );
-    }
-
-    const frames = Array.from(robot.links.values(), (link) => link.name);
-    const transforms = Array.from(robot.joints.values(), (joint) => {
-      const translation = joint.origin.xyz;
-      const rotation = eulerToQuaternion(joint.origin.rpy);
-      const transform: TransformData = {
-        parent: joint.parent,
-        child: joint.child,
-        translation,
-        rotation,
-        joint,
-      };
-      return transform;
-    });
-
-    return { robot, frames, transforms };
+    return bindUrdfFramePrefix(robot, framePrefix);
   } catch (err: unknown) {
     throw new Error(`Failed to parse ${text.length} byte URDF: ${err}`);
   }

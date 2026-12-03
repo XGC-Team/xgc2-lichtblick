@@ -185,6 +185,8 @@ export class TopicMarkers extends Renderable<MarkerTopicUserData> {
       }
       this.add(renderable);
       ns.markersById.set(marker.id, renderable);
+      // MarkerPool.acquire already initializes newly constructed or recycled renderables.
+      return;
     }
 
     renderable.update(marker, receiveTime);

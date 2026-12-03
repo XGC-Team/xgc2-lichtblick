@@ -484,7 +484,7 @@ describe("PointCloud flat buffer updates", () => {
     renderable.dispose();
   });
 
-  it("retains automatic gradient extrema and per-point reads, including NaN colors", () => {
+  it("uses float32 fast path for aligned gradient clouds while retaining automatic extrema and NaN parity", () => {
     const { renderable, settings } = fixture({
       colorMode: "gradient",
       gradient: ["#00000080", "#ffffff80"],
@@ -492,7 +492,7 @@ describe("PointCloud flat buffer updates", () => {
     const reads = jest.spyOn(DataView.prototype, "getFloat32");
     const conversions = trackConversions();
     renderable.updatePointCloud(cloud([0, 5, 10]), undefined, settings, 1n);
-    expect(reads).toHaveBeenCalledTimes(15);
+    expect(reads).not.toHaveBeenCalled();
     expect(conversions).toHaveBeenCalledTimes(3);
     const [points] = geometries(renderable);
     expect(Array.from(points!.attributes.color!.array)).toEqual([
@@ -501,7 +501,7 @@ describe("PointCloud flat buffer updates", () => {
     reads.mockClear();
     conversions.mockClear();
     renderable.updatePointCloud(cloud([0, Number.NaN, 10]), undefined, settings, 2n);
-    expect(reads).toHaveBeenCalledTimes(15);
+    expect(reads).not.toHaveBeenCalled();
     expect(conversions).toHaveBeenCalledTimes(3);
     expect(Array.from(points!.attributes.color!.array)).toEqual(Array(12).fill(0));
     renderable.dispose();

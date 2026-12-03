@@ -86,6 +86,29 @@ export function UnconnectedPanelLayout(props: Readonly<Props>): React.ReactEleme
   const { savePanelConfigs } = useCurrentLayoutActions();
   const mosaicId = usePanelMosaicId();
   const { layout, onChange, tabId, loadingComponent } = props;
+  const [previewLayout, setPreviewLayout] = React.useState<MosaicNode<string> | undefined>(
+    undefined,
+  );
+  // react-mosaic-component's Split does not cancel its trailing throttled onChange on
+  // mouseup; suppress trailing previews right after release until a new pointer gesture starts.
+  const suppressPreviewUntilRef = React.useRef(0);
+  React.useEffect(() => {
+    const clearSuppress = () => {
+      suppressPreviewUntilRef.current = 0;
+    };
+    window.addEventListener("mousedown", clearSuppress, true);
+    window.addEventListener("touchstart", clearSuppress, true);
+    return () => {
+      window.removeEventListener("mousedown", clearSuppress, true);
+      window.removeEventListener("touchstart", clearSuppress, true);
+    };
+  }, []);
+  // Any authoritative upstream layout change (layout switch, panel add/remove, undo/redo)
+  // supersedes any in-flight local splitter preview.
+  React.useEffect(() => {
+    setPreviewLayout(undefined);
+  }, [layout]);
+  const displayedLayout = previewLayout ?? layout;
   const createTile = useCallback(
     (config?: { type?: string; panelConfig?: PanelConfig }) => {
       const defaultPanelType = "RosOut";
@@ -159,13 +182,21 @@ export function UnconnectedPanelLayout(props: Readonly<Props>): React.ReactEleme
 
   const bodyToRender = useMemo(
     () =>
-      layout != undefined ? (
+      displayedLayout != undefined ? (
         <MosaicWithoutDragDropContext
           renderTile={renderTile}
           className="mosaic-foxglove-theme" // prevent the default mosaic theme from being applied
           resize={{ minimumPaneSizePercentage: 2 }}
-          value={layout}
+          value={displayedLayout}
           onChange={(newLayout) => {
+            if (performance.now() < suppressPreviewUntilRef.current) {
+              return;
+            }
+            setPreviewLayout(newLayout ?? undefined);
+          }}
+          onRelease={(newLayout) => {
+            suppressPreviewUntilRef.current = performance.now() + 100;
+            setPreviewLayout(undefined);
             onChange(newLayout ?? undefined);
           }}
           mosaicId={mosaicId}
@@ -173,7 +204,7 @@ export function UnconnectedPanelLayout(props: Readonly<Props>): React.ReactEleme
       ) : (
         <EmptyPanelLayout tabId={tabId} />
       ),
-    [layout, mosaicId, onChange, renderTile, tabId],
+    [displayedLayout, mosaicId, onChange, renderTile, tabId],
   );
 
   return (

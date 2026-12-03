@@ -136,7 +136,7 @@
               "visible": true
             },
             "/uav1/path": {
-              "gradient": ["#f2003c80", "#f2003cff"],
+              "gradient": ["#0072b280", "#0072b2ff"],
               "lineWidth": 0.04,
               "type": "line",
               "visible": true
@@ -212,7 +212,7 @@
               "visible": true
             },
             "/uav1/ar_path": {
-              "gradient": ["#f2003c80", "#f2003cff"],
+              "gradient": ["#0072b280", "#0072b2ff"],
               "lineWidth": 0.04,
               "type": "line",
               "visible": true
@@ -277,7 +277,7 @@
       "userNodes": {}
     },
     "name": "defaults-one-uav",
-    "layoutSha256": "490fd14486b2219b049940e5e8c7df9d593e76c659e6122408da34932ee13daa"
+    "layoutSha256": "e0077214daac00ce306298bccf6d9b552ecc819fe73bab5916f3632b55a0c6be"
   },
   {
     "input": {
@@ -467,7 +467,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#f2003c80", "#f2003cff"]
+              "gradient": ["#0072b280", "#0072b2ff"]
             },
             "/venue/reference_cloud": {
               "visible": true,
@@ -618,7 +618,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#f2003c80", "#f2003cff"]
+              "gradient": ["#0072b280", "#0072b2ff"]
             },
             "/xgc/display/robot_0/plan": {
               "visible": true,
@@ -695,7 +695,7 @@
       }
     },
     "name": "every-declared-type",
-    "layoutSha256": "b83937961c4482a2c92e37bb8ce9b9f4cdf8e9e668df7df4b35159723f1a4986"
+    "layoutSha256": "d25d6075fa112c70750333850c2c4f600906910a91e697546cfe86ec27b54c39"
   },
   {
     "input": {
@@ -966,13 +966,13 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#f2003c80", "#f2003cff"]
+              "gradient": ["#0072b280", "#0072b2ff"]
             },
             "/uav2/path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ff704380", "#ff7043ff"]
+              "gradient": ["#1f7fb880", "#1f7fb8ff"]
             },
             "/ugv1/history/path": {
               "visible": true,
@@ -1136,13 +1136,13 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#f2003c80", "#f2003cff"]
+              "gradient": ["#0072b280", "#0072b2ff"]
             },
             "/uav2/ar_path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ff704380", "#ff7043ff"]
+              "gradient": ["#1f7fb880", "#1f7fb8ff"]
             },
             "/ugv1/history/path": {
               "visible": true,
@@ -1212,7 +1212,7 @@
       }
     },
     "name": "physical-usb-camera",
-    "layoutSha256": "1313f75e8c3976d15ed3c1d5a86e227aac4e939032b34d00ced36b26d12551fe"
+    "layoutSha256": "4d79555edd1950c74b7e2a592cf09dfa4beace90643843963a9c3505b597e2a3"
   },
   {
     "input": {
@@ -2145,7 +2145,7 @@
               "visible": true
             },
             "/uav1/path": {
-              "gradient": ["#f2003c80", "#f2003cff"],
+              "gradient": ["#0072b280", "#0072b2ff"],
               "lineWidth": 0.04,
               "type": "line",
               "visible": true
@@ -2159,7 +2159,7 @@
               "visible": false
             },
             "/uav2/path": {
-              "gradient": ["#ff704380", "#ff7043ff"],
+              "gradient": ["#1f7fb880", "#1f7fb8ff"],
               "lineWidth": 0.04,
               "type": "line",
               "visible": true
@@ -2326,13 +2326,13 @@
               "visible": true
             },
             "/uav1/ar_path": {
-              "gradient": ["#f2003c80", "#f2003cff"],
+              "gradient": ["#0072b280", "#0072b2ff"],
               "lineWidth": 0.04,
               "type": "line",
               "visible": true
             },
             "/uav2/ar_path": {
-              "gradient": ["#ff704380", "#ff7043ff"],
+              "gradient": ["#1f7fb880", "#1f7fb8ff"],
               "lineWidth": 0.04,
               "type": "line",
               "visible": true
@@ -2391,7 +2391,7 @@
       "userNodes": {}
     },
     "name": "replay-pixels",
-    "layoutSha256": "f57e656007a9a958e5ef65ca1fc0fe5bad0b47febb791f27c4ae50ce5067bc8d"
+    "layoutSha256": "cf86224c4cd1057b0b7405d504b4b74295164d620049959ac542ae6e004f0224"
   },
   {
     "input": {
@@ -2674,13 +2674,13 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#f2003c80", "#f2003cff"]
+              "gradient": ["#0072b280", "#0072b2ff"]
             },
             "/uav2/path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ff704380", "#ff7043ff"]
+              "gradient": ["#1f7fb880", "#1f7fb8ff"]
             },
             "/ugv1/history/path": {
               "visible": true,
@@ -2881,13 +2881,13 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#f2003c80", "#f2003cff"]
+              "gradient": ["#0072b280", "#0072b2ff"]
             },
             "/uav2/ar_path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ff704380", "#ff7043ff"]
+              "gradient": ["#1f7fb880", "#1f7fb8ff"]
             },
             "/ugv1/history/path": {
               "visible": true,
@@ -2996,7 +2996,7 @@
       }
     },
     "name": "hybrid-mixed",
-    "layoutSha256": "88efd387e6debaf63c7b5c7bcf74924e3cf22e3164b4e888c22391f1d545fda9"
+    "layoutSha256": "9aabf7605fe928aa1f9c1f0536b781add246a628ebc73aebe39aba4f4494ec9a"
   },
   {
     "input": {
@@ -3600,7 +3600,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#f2003c80", "#f2003cff"]
+              "gradient": ["#0072b280", "#0072b2ff"]
             },
             "/uav2/visual_robot_description": {
               "visible": false,
@@ -3610,7 +3610,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ff704380", "#ff7043ff"]
+              "gradient": ["#1f7fb880", "#1f7fb8ff"]
             },
             "/uav3/visual_robot_description": {
               "visible": false,
@@ -3620,7 +3620,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ab47bc80", "#ab47bcff"]
+              "gradient": ["#2d887580", "#2d8875ff"]
             },
             "/uav4/visual_robot_description": {
               "visible": false,
@@ -3630,7 +3630,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ec407a80", "#ec407aff"]
+              "gradient": ["#009e7380", "#009e73ff"]
             },
             "/uav5/visual_robot_description": {
               "visible": false,
@@ -3640,7 +3640,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#7e57c280", "#7e57c2ff"]
+              "gradient": ["#56b4e980", "#56b4e9ff"]
             },
             "/uav6/visual_robot_description": {
               "visible": false,
@@ -3650,7 +3650,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ef535080", "#ef5350ff"]
+              "gradient": ["#3f7a2d80", "#3f7a2dff"]
             },
             "/uav7/visual_robot_description": {
               "visible": false,
@@ -3660,7 +3660,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ffa72680", "#ffa726ff"]
+              "gradient": ["#42647f80", "#42647fff"]
             },
             "/uav8/visual_robot_description": {
               "visible": false,
@@ -3670,7 +3670,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#d4e15780", "#d4e157ff"]
+              "gradient": ["#00659e80", "#00659eff"]
             },
             "/uav9/visual_robot_description": {
               "visible": false,
@@ -3680,7 +3680,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#f2003c80", "#f2003cff"]
+              "gradient": ["#0072b280", "#0072b2ff"]
             },
             "/uav10/visual_robot_description": {
               "visible": false,
@@ -3690,7 +3690,7 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ff704380", "#ff7043ff"]
+              "gradient": ["#1f7fb880", "#1f7fb8ff"]
             },
             "/uav1/simple_lidar/points": {
               "visible": false,
@@ -4038,61 +4038,61 @@
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#f2003c80", "#f2003cff"]
+              "gradient": ["#0072b280", "#0072b2ff"]
             },
             "/uav2/ar_path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ff704380", "#ff7043ff"]
+              "gradient": ["#1f7fb880", "#1f7fb8ff"]
             },
             "/uav3/ar_path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ab47bc80", "#ab47bcff"]
+              "gradient": ["#2d887580", "#2d8875ff"]
             },
             "/uav4/ar_path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ec407a80", "#ec407aff"]
+              "gradient": ["#009e7380", "#009e73ff"]
             },
             "/uav5/ar_path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#7e57c280", "#7e57c2ff"]
+              "gradient": ["#56b4e980", "#56b4e9ff"]
             },
             "/uav6/ar_path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ef535080", "#ef5350ff"]
+              "gradient": ["#3f7a2d80", "#3f7a2dff"]
             },
             "/uav7/ar_path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ffa72680", "#ffa726ff"]
+              "gradient": ["#42647f80", "#42647fff"]
             },
             "/uav8/ar_path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#d4e15780", "#d4e157ff"]
+              "gradient": ["#00659e80", "#00659eff"]
             },
             "/uav9/ar_path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#f2003c80", "#f2003cff"]
+              "gradient": ["#0072b280", "#0072b2ff"]
             },
             "/uav10/ar_path": {
               "visible": true,
               "type": "line",
               "lineWidth": 0.04,
-              "gradient": ["#ff704380", "#ff7043ff"]
+              "gradient": ["#1f7fb880", "#1f7fb8ff"]
             },
             "/xgc/display/robot_0/plan": {
               "visible": true,
@@ -4286,7 +4286,7 @@
       }
     },
     "name": "lidar-fleet",
-    "layoutSha256": "3dd310b8ba71fd03faa4b3a991cefd62c4c0f746a5739b1b1c09dd712469ee86"
+    "layoutSha256": "6e073e8c551cc824acb998efea055314682dd5a249989fbd576f5b05a96b7631"
   },
   {
     "input": {

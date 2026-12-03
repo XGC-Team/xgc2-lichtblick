@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { Button } from "@mui/material";
 import * as _ from "lodash-es";
 import { useSnackbar } from "notistack";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -53,7 +54,12 @@ import panelsReducer from "@lichtblick/suite-base/providers/CurrentLayoutProvide
 import { AppEvent } from "@lichtblick/suite-base/services/IAnalytics";
 import { LayoutLoader } from "@lichtblick/suite-base/services/ILayoutLoader";
 import { LayoutManagerEventTypes } from "@lichtblick/suite-base/services/ILayoutManager";
-import { isLayoutEqual } from "@lichtblick/suite-base/services/LayoutManager/utils/isLayoutEqual";
+import {
+  draftForLayout,
+  flushBeforeLayoutSwitch,
+  LayoutDraftConflict,
+  saveLayoutIfChanged,
+} from "@lichtblick/suite-base/services/LayoutManager/layoutSaveCoordinator";
 import { PanelConfig, PlaybackConfig, UserScripts } from "@lichtblick/suite-base/types/panels";
 import { windowAppURLState } from "@lichtblick/suite-base/util/appURLState";
 import { getPanelTypeFromId } from "@lichtblick/suite-base/util/layout";
@@ -77,7 +83,7 @@ export default function CurrentLayoutProvider({
 }: React.PropsWithChildren<{
   loaders?: readonly LayoutLoader[];
 }>): React.JSX.Element {
-  const { enqueueSnackbar } = useSnackbar();
+  const { enqueueSnackbar, closeSnackbar } = useSnackbar();
   const { getUserProfile, setUserProfile } = useUserProfileStorage();
   const layoutManager = useLayoutManager();
   const analytics = useAnalytics();
@@ -153,17 +159,25 @@ export default function CurrentLayoutProvider({
         if (!isMounted()) {
           return;
         }
+        flushBeforeLayoutSwitch();
         const previous = layoutStateRef.current;
         try {
           const active = previous.selectedLayout;
+          if (active?.draftOrigin?.refused) {
+            // Desktop's global IPC token must be refreshed on explicit navigation
+            // before selecting a recovered layout or updating the active profile.
+            await active.draftOrigin.reloadAfterConflict?.();
+          }
           if (active?.data && active.id !== id) {
             setLayoutState({ selectedLayout: { ...active, loading: true } });
-            const saved = await layoutManager.getLayout(active.id);
-            if (!isMounted()) {
-              return;
-            }
-            if (saved && !isLayoutEqual(saved.working?.data ?? saved.baseline.data, active.data)) {
-              await layoutManager.updateLayout({ id: active.id, data: active.data });
+            if (active.edited === true) {
+              await saveLayoutIfChanged(
+                layoutManager,
+                active.id,
+                active.data,
+                isMounted,
+                active.draftOrigin,
+              );
             }
           }
           if (!isMounted()) {
@@ -203,14 +217,25 @@ export default function CurrentLayoutProvider({
                 id: layout.id,
                 data: layout.working?.data ?? layout.baseline.data,
                 name: layout.name,
+                draftOrigin: draftForLayout(layout),
               },
             });
+            if (
+              layoutManager.error instanceof LayoutDraftConflict &&
+              layoutManager.error.layoutId === id
+            ) {
+              layoutManager.setError(undefined);
+            }
           }
         } catch (error) {
-          console.error(error);
-          enqueueSnackbar(`The layout could not be loaded. ${error.toString()}`, {
-            variant: "error",
-          });
+          if (error instanceof LayoutDraftConflict) {
+            layoutManager.setError(error);
+          } else {
+            console.error(error);
+            enqueueSnackbar(`The layout could not be loaded. ${error.toString()}`, {
+              variant: "error",
+            });
+          }
           setIncompatibleLayoutVersionError(false);
           setLayoutState(previous);
         }
@@ -221,11 +246,43 @@ export default function CurrentLayoutProvider({
     [enqueueSnackbar, isMounted, layoutManager, setLayoutState, setUserProfile],
   );
 
+  // Keep the refused draft available for inspection. Only explicit re-selection
+  // or this discard action starts an editing session from the recovered record.
+  useEffect(() => {
+    const onError = () => {
+      const error = layoutManager.error;
+      if (!(error instanceof LayoutDraftConflict)) return;
+      enqueueSnackbar(error.message, {
+        key: `layout-conflict-${error.layoutId}`,
+        variant: "error",
+        preventDuplicate: true,
+        action: (key) => (
+          <Button
+            color="inherit"
+            onClick={() => {
+              closeSnackbar(key);
+              if (layoutStateRef.current.selectedLayout?.id === error.layoutId) {
+                void setSelectedLayoutId(error.layoutId, {
+                  saveToProfile: false,
+                });
+              }
+            }}
+          >
+            Reload saved layout
+          </Button>
+        ),
+      });
+    };
+    layoutManager.on("errorchange", onError);
+    return () => layoutManager.off("errorchange", onError);
+  }, [closeSnackbar, enqueueSnackbar, layoutManager, setSelectedLayoutId]);
+
   const performAction = useCallback(
     (action: PanelsActions) => {
       if (
         layoutStateRef.current.selectedLayout?.data == undefined ||
-        layoutStateRef.current.selectedLayout.loading === true
+        layoutStateRef.current.selectedLayout.loading === true ||
+        layoutStateRef.current.selectedLayout.draftOrigin?.refused === true
       ) {
         return;
       }
@@ -245,9 +302,8 @@ export default function CurrentLayoutProvider({
         // discared shared panel state for panel types that are no longer in the layout
         sharedPanelState: _.pick(layoutStateRef.current.sharedPanelState, panelTypesInUse),
         selectedLayout: {
-          id: layoutStateRef.current.selectedLayout.id,
+          ...layoutStateRef.current.selectedLayout,
           data: newData,
-          name: layoutStateRef.current.selectedLayout.name,
           edited: true,
         },
       });
@@ -274,6 +330,7 @@ export default function CurrentLayoutProvider({
             id: updatedLayout.id,
             data: updatedLayout.working?.data ?? updatedLayout.baseline.data,
             name: updatedLayout.name,
+            draftOrigin: draftForLayout(updatedLayout),
           },
         });
       }
@@ -350,6 +407,7 @@ export default function CurrentLayoutProvider({
             loading: false,
             id: reusable.id,
             name: reusable.name,
+            draftOrigin: draftForLayout(reusable),
             data,
           },
         });

@@ -263,12 +263,13 @@ export class CoreUiDocumentClient {
     key: string,
     value: unknown,
     expectedRevision: string,
+    encodedBody?: string,
   ): Promise<CoreUiMetadata> {
     const id = encodeCoreUiKey(key);
     const result = await this.#request(`/${kind}/${id}?expectedRevision=${expectedRevision}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key, value }),
+      body: encodedBody ?? JSON.stringify({ key, value }),
     });
     return metadata(parseResponse(result), kind, id);
   }

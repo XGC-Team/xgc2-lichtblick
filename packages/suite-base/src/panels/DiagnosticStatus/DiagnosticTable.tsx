@@ -53,29 +53,37 @@ export default function DiagnosticTable({
   const { classes } = useStyles();
   const tableRef = useRef<HTMLTableElement>(ReactNull);
 
+  const [previewSplitFraction, setPreviewSplitFraction] = useState<number | undefined>(undefined);
+  const pendingSplitFractionRef = useRef<number | undefined>(undefined);
+  const effectiveSplitFraction = previewSplitFraction ?? splitFraction;
+
   const resizeMouseDown = useCallback((event: React.MouseEvent) => {
     setResizing(true);
     event.preventDefault();
   }, []);
   const resizeMouseUp = useCallback(() => {
     setResizing(false);
-  }, []);
-  const resizeMouseMove = useCallback(
-    (event: MouseEvent) => {
-      if (!tableRef.current) {
-        return;
-      }
+    const committed = pendingSplitFractionRef.current;
+    pendingSplitFractionRef.current = undefined;
+    setPreviewSplitFraction(undefined);
+    if (committed != undefined) {
+      onChangeSplitFraction(committed);
+    }
+  }, [onChangeSplitFraction]);
+  const resizeMouseMove = useCallback((event: MouseEvent) => {
+    if (!tableRef.current) {
+      return;
+    }
 
-      const { left, right } = tableRef.current.getBoundingClientRect();
-      const newSplitFraction = _.clamp(
-        (event.clientX - left) / (right - left),
-        MIN_SPLIT_FRACTION,
-        1 - MIN_SPLIT_FRACTION,
-      );
-      onChangeSplitFraction(newSplitFraction);
-    },
-    [onChangeSplitFraction],
-  );
+    const { left, right } = tableRef.current.getBoundingClientRect();
+    const newSplitFraction = _.clamp(
+      (event.clientX - left) / (right - left),
+      MIN_SPLIT_FRACTION,
+      1 - MIN_SPLIT_FRACTION,
+    );
+    pendingSplitFractionRef.current = newSplitFraction;
+    setPreviewSplitFraction(newSplitFraction);
+  }, []);
 
   const [resizing, setResizing] = useState(false);
   useEffect(() => {
@@ -178,7 +186,7 @@ export default function DiagnosticTable({
       <div
         className={classes.resizeHandle}
         style={{
-          left: `${100 * splitFraction}%`,
+          left: `${100 * effectiveSplitFraction}%`,
         }}
         onMouseDown={resizeMouseDown}
         data-testid="DiagnosticTable-resizeHandle"
@@ -189,7 +197,7 @@ export default function DiagnosticTable({
           <TableRow style={{ height: 0 }}>
             <TableCell
               padding="none"
-              style={{ width: `${100 * splitFraction}%`, borderRight: "none" }}
+              style={{ width: `${100 * effectiveSplitFraction}%`, borderRight: "none" }}
             />
             <TableCell padding="none" style={{ borderLeft: "none" }} />
           </TableRow>

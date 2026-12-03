@@ -72,6 +72,7 @@ export type RendererEvents = {
   /** Fired when the structure of the transform tree changes ie: new frame added/removed or frame assigned new parent */
   transformTreeUpdated: (renderer: IRenderer) => void;
   settingsTreeChange: (renderer: IRenderer) => void;
+  settingsConsumerChanged: (state: "active" | "idle", renderer: IRenderer) => void;
   configChange: (renderer: IRenderer) => void;
   schemaSubscriptionsChanged: (renderer: IRenderer) => void;
   topicSubscriptionsChanged: (renderer: IRenderer) => void;
@@ -441,6 +442,8 @@ export interface IRenderer extends EventEmitter<RendererEvents> {
    */
   canvasVisibility(): CanvasVisibility;
   setCanvasVisibility(visibility: CanvasVisibility): void;
+  settingsConsumerState?: "active" | "idle";
+  setSettingsConsumerState?(state: "active" | "idle"): void;
 
   /**
    * Resolves once all scene extensions have finished any in-flight asynchronous video decoding.

@@ -10,14 +10,14 @@ const assert = require("node:assert/strict");
 
 const palettes = {
   px4_multirotor: [
-    "#f2003c",
-    "#ff7043",
-    "#ab47bc",
-    "#ec407a",
-    "#7e57c2",
-    "#ef5350",
-    "#ffa726",
-    "#d4e157",
+    "#0072b2",
+    "#1f7fb8",
+    "#2d8875",
+    "#009e73",
+    "#56b4e9",
+    "#3f7a2d",
+    "#42647f",
+    "#00659e",
   ],
   scout_mini: [
     "#cbab01",
@@ -72,6 +72,7 @@ const VIEWER_DEFAULTS = Object.freeze({
   mecanumPalette: palettes.mecanum_ugv,
   sceneNamespace: "",
   obstacleSceneVisible: true,
+  obstacleSceneColor: null,
   transformTopics: [],
   plotPaths: [],
   simpleLidarVisible: false,
@@ -80,6 +81,7 @@ const VIEWER_DEFAULTS = Object.freeze({
   frameWorldBoundary: false,
   initialViewBounds: null,
   historyMaxRateHz: 2,
+  historyColor: null,
   historyLineWidth: 0.04,
   historyVisible: true,
   historyShowPoseAxes: false,
@@ -114,6 +116,7 @@ const visible = (value = true) => ({ visible: value });
 const overlay = (value) => ({ visible: value, showOutlines: false });
 const slot = (name) => Number(/\d+$/.exec(name)?.[0] ?? 0);
 const object = (value) => value != null && typeof value === "object" && !array(value);
+const EXPLICIT_HISTORY_LINE_WIDTH = Symbol("explicitHistoryLineWidth");
 
 /** Projects Core's frozen RobotFact without changing its binding or asset. */
 function mapRobotFact(fact) {
@@ -209,7 +212,11 @@ function mapViewInput(input) {
     slots.add(robot.slotId);
     namespaces.add(robot.namespace);
   }
-  return {
+  const explicitHistoryLineWidth =
+    input.parameters != null &&
+    Object.hasOwn(input.parameters, "historyLineWidth") &&
+    input.parameters.historyLineWidth !== undefined;
+  const mapped = {
     parameters: {
       ...structuredClone(VIEWER_DEFAULTS),
       ...input.parameters,
@@ -220,6 +227,11 @@ function mapViewInput(input) {
     camera: input.camera,
     robots,
   };
+  Object.defineProperty(mapped, EXPLICIT_HISTORY_LINE_WIDTH, {
+    value: explicitHistoryLineWidth,
+    enumerable: false,
+  });
+  return mapped;
 }
 
 function prepareLayout(input) {
@@ -228,6 +240,10 @@ function prepareLayout(input) {
     "explicit parameters and frozen robots required",
   );
   assert(input.robots.length <= 256, "at most 256 robots");
+  const explicitHistoryLineWidth = Object.hasOwn(input, EXPLICIT_HISTORY_LINE_WIDTH)
+    ? Boolean(input[EXPLICIT_HISTORY_LINE_WIDTH])
+    : Object.hasOwn(input.parameters, "historyLineWidth") &&
+      input.parameters.historyLineWidth !== undefined;
   const p = {
     ...VIEWER_DEFAULTS,
     ...input.parameters,
@@ -244,6 +260,7 @@ function prepareLayout(input) {
   assert(
     [
       "3d",
+      "camera-ar",
       "3d-camera-ar",
       "camera-ar-3d",
       "3d-above-camera-ar",
@@ -296,6 +313,26 @@ function prepareLayout(input) {
     "predictionShowPoseAxes",
   ]) {
     assert(typeof p[key] === "boolean", `invalid ${key}`);
+  }
+  if (p.obstacleSceneColor == null) {
+    p.obstacleSceneColor = null;
+  } else {
+    assert(
+      array(p.obstacleSceneColor) &&
+        p.obstacleSceneColor.length === 4 &&
+        p.obstacleSceneColor.every((c) => within(c, 0, 1)),
+      "invalid obstacleSceneColor",
+    );
+    p.obstacleSceneColor = p.obstacleSceneColor.slice();
+  }
+  if (p.historyColor == null) {
+    p.historyColor = null;
+  } else {
+    assert(
+      typeof p.historyColor === "string" && colorPattern.test(p.historyColor),
+      "invalid historyColor",
+    );
+    p.historyColor = p.historyColor.toLowerCase();
   }
   const initialView = p.initialViewBounds;
   if (initialView !== null) {
@@ -407,20 +444,23 @@ function prepareLayout(input) {
           ? "mecanumPalette"
           : "uavPalette"
     ] ||
-      palettes[robot.kind] || ["#f2003c"];
+      palettes[robot.kind] || [palettes.px4_multirotor[0]];
     return palette[peers.findIndex((v) => v.name === robot.name) % palette.length].toLowerCase();
   };
   const history = (robot) => {
     if (!p.historyVisible) {
       return undefined;
     }
-    const color = paletteColor(robot);
+    const customColor = p.historyColor;
+    const color = customColor || paletteColor(robot);
     const axes = p.historyShowPoseAxes;
     const settings = {
       visible: true,
       type: axes ? "line-axes" : "line",
-      lineWidth: robot.visualization.pathLineWidthMeters || p.historyLineWidth,
-      gradient: [color + "80", color + "ff"],
+      lineWidth: explicitHistoryLineWidth
+        ? p.historyLineWidth
+        : robot.visualization.pathLineWidthMeters || p.historyLineWidth,
+      gradient: customColor ? [color + "38", color + "80"] : [color + "80", color + "ff"],
     };
     if (axes) {
       settings.axisScale = p.predictionAxisScale;
@@ -823,12 +863,15 @@ function prepareLayout(input) {
     cameraState,
   };
   if (p.sceneNamespace && p.obstacleSceneVisible) {
-    three.scene.obstacleScene = { namespace: p.sceneNamespace };
+    three.scene.obstacleScene = {
+      namespace: p.sceneNamespace,
+      ...(p.obstacleSceneColor ? { color: p.obstacleSceneColor.slice() } : {}),
+    };
   }
   if (Object.keys(layers).length) {
     three.layers = layers;
   }
-  const configById = { "3D!xgc2": three };
+  const configById = p.layoutMode === "camera-ar" ? {} : { "3D!xgc2": three };
   let layout = "3D!xgc2";
   if (p.layoutMode !== "3d") {
     const image = {
@@ -852,6 +895,16 @@ function prepareLayout(input) {
       image.scene.obstacleScene = {
         namespace: p.sceneNamespace,
         opacity: 0.4,
+        ...(p.obstacleSceneColor
+          ? {
+              color: [
+                p.obstacleSceneColor[0],
+                p.obstacleSceneColor[1],
+                p.obstacleSceneColor[2],
+                p.obstacleSceneColor[3] * 0.4,
+              ],
+            }
+          : {}),
       };
     }
     const imageLayers = urdf(
@@ -870,40 +923,44 @@ function prepareLayout(input) {
       image.layers = imageLayers;
     }
     configById["Image!xgc2-camera-ar"] = image;
-    const reversed = ["camera-ar-3d", "camera-ar-above-3d"].includes(p.layoutMode);
-    layout = {
-      first: reversed ? "Image!xgc2-camera-ar" : "3D!xgc2",
-      second: reversed ? "3D!xgc2" : "Image!xgc2-camera-ar",
-      direction: p.layoutMode.includes("above") ? "column" : "row",
-      splitPercentage: 45,
-    };
-    if (p.layoutMode === "3d-above-camera-ar-plot") {
-      configById["Plot!xgc2-plot"] = {
-        paths: p.plotPaths.map((value) => ({
-          value,
-          enabled: true,
-          timestampMethod: "receiveTime",
-        })),
-        showLegend: true,
-        legendDisplay: "floating",
-        showPlotValuesInLegend: false,
-        showXAxisLabels: true,
-        showYAxisLabels: true,
-        isSynced: true,
-        xAxisVal: "timestamp",
-        sidebarDimension: 240,
-      };
+    if (p.layoutMode === "camera-ar") {
+      layout = "Image!xgc2-camera-ar";
+    } else {
+      const reversed = ["camera-ar-3d", "camera-ar-above-3d"].includes(p.layoutMode);
       layout = {
-        first: "3D!xgc2",
-        second: {
-          first: "Image!xgc2-camera-ar",
-          second: "Plot!xgc2-plot",
-          direction: "row",
-          splitPercentage: 50,
-        },
-        direction: "column",
-        splitPercentage: 50,
+        first: reversed ? "Image!xgc2-camera-ar" : "3D!xgc2",
+        second: reversed ? "3D!xgc2" : "Image!xgc2-camera-ar",
+        direction: p.layoutMode.includes("above") ? "column" : "row",
+        splitPercentage: 45,
       };
+      if (p.layoutMode === "3d-above-camera-ar-plot") {
+        configById["Plot!xgc2-plot"] = {
+          paths: p.plotPaths.map((value) => ({
+            value,
+            enabled: true,
+            timestampMethod: "receiveTime",
+          })),
+          showLegend: true,
+          legendDisplay: "floating",
+          showPlotValuesInLegend: false,
+          showXAxisLabels: true,
+          showYAxisLabels: true,
+          isSynced: true,
+          xAxisVal: "timestamp",
+          sidebarDimension: 240,
+        };
+        layout = {
+          first: "3D!xgc2",
+          second: {
+            first: "Image!xgc2-camera-ar",
+            second: "Plot!xgc2-plot",
+            direction: "row",
+            splitPercentage: 50,
+          },
+          direction: "column",
+          splitPercentage: 50,
+        };
+      }
     }
   }
   return {

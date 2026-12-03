@@ -503,6 +503,9 @@ describe("3D Renderer", () => {
       const { renderer, hoverCanvas } = createHoverRenderer();
 
       const hoveredSpy = jest.fn();
+      const edit = jest.fn();
+      renderer.addListener("configChange", edit);
+      renderer.addListener("cameraMove", edit);
       renderer.addListener("renderableHovered", hoveredSpy);
 
       hoverCanvas.dispatchEvent(new MouseEvent("mousemove", { clientX: 10, clientY: 10 }));
@@ -514,6 +517,7 @@ describe("3D Renderer", () => {
       jest.advanceTimersByTime(HOVER_PICK_THROTTLE_MS);
       hoverCanvas.dispatchEvent(new MouseEvent("mousemove", { clientX: 13, clientY: 13 }));
       expect(hoveredSpy).toHaveBeenCalledTimes(2);
+      expect(edit).not.toHaveBeenCalled();
 
       renderer.dispose();
     });

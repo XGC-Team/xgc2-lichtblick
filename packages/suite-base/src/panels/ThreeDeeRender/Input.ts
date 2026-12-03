@@ -87,6 +87,8 @@ export class Input extends EventEmitter<InputEvents> {
     canvas.addEventListener("touchend", this.#onTouchEnd, { passive: false });
     canvas.addEventListener("touchmove", this.#onTouchMove, { passive: false });
     canvas.addEventListener("touchcancel", this.#onTouchCancel, { passive: false });
+    window.addEventListener("scroll", this.#invalidateRect, { capture: true, passive: true });
+    window.addEventListener("resize", this.#invalidateRect, { passive: true });
   }
 
   public dispose(): void {
@@ -100,6 +102,8 @@ export class Input extends EventEmitter<InputEvents> {
 
     this.removeAllListeners();
     this.#resizeObserver.disconnect();
+    window.removeEventListener("scroll", this.#invalidateRect, true);
+    window.removeEventListener("resize", this.#invalidateRect);
 
     canvas.removeEventListener("mousedown", this.#onMouseDown);
     canvas.removeEventListener("mousemove", this.#onMouseMove);
@@ -138,7 +142,16 @@ export class Input extends EventEmitter<InputEvents> {
     window.addEventListener("blur", stop);
   }
 
+  #cachedRect: DOMRect | undefined;
+  #cachedRectStamp = -Infinity;
+  #rectDirty = true;
+
+  #invalidateRect = (): void => {
+    this.#rectDirty = true;
+  };
+
   #scheduleResize = (): void => {
+    this.#rectDirty = true;
     if (this.#disposed || this.#resizeFrame != undefined) {
       return;
     }
@@ -151,6 +164,7 @@ export class Input extends EventEmitter<InputEvents> {
   };
 
   #onResize = (): void => {
+    this.#rectDirty = true;
     if (this.#canvas.parentElement) {
       const newSize = innerSize(this.#canvas.parentElement);
       if (isNaN(newSize.width) || isNaN(newSize.height)) {
@@ -165,6 +179,7 @@ export class Input extends EventEmitter<InputEvents> {
   };
 
   #onMouseDown = (event: MouseEvent): void => {
+    this.#rectDirty = true;
     this.#startClientPos = new THREE.Vector2(event.offsetX, event.offsetY);
     this.#updateCursorCoords(event);
     this.emit("mousedown", this.#cursorCoords, this.#worldSpaceCursorCoords, event);
@@ -192,6 +207,7 @@ export class Input extends EventEmitter<InputEvents> {
       return;
     }
 
+    this.#rectDirty = true;
     this.#updateCursorCoords(event);
     this.emit("click", this.#cursorCoords, this.#worldSpaceCursorCoords, event);
   };
@@ -221,8 +237,19 @@ export class Input extends EventEmitter<InputEvents> {
     event.preventDefault();
   };
 
+  #getCanvasRect(timeStamp: number): DOMRect {
+    // Refresh on explicit invalidation (resize, scroll, mousedown, click) or at most
+    // once per display frame (~16 ms) to avoid repeated forced layout reads during drags.
+    if (this.#rectDirty || this.#cachedRect == undefined || timeStamp - this.#cachedRectStamp > 16) {
+      this.#cachedRect = this.#canvas.getBoundingClientRect();
+      this.#cachedRectStamp = timeStamp;
+      this.#rectDirty = false;
+    }
+    return this.#cachedRect;
+  }
+
   #updateCursorCoords(event: MouseEvent): void {
-    const canvasRect = this.#canvas.getBoundingClientRect();
+    const canvasRect = this.#getCanvasRect(event.timeStamp);
     const offsetX = event.clientX - canvasRect.left;
     const offsetY = event.clientY - canvasRect.top;
 

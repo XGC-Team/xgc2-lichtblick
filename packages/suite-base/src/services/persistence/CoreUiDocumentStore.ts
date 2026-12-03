@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (C) 2023-2026 Bayerische Motoren Werke Aktiengesellschaft (BMW AG)<lichtblick@bmwgroup.com>
 // SPDX-License-Identifier: MPL-2.0
 
+import { equalJsonValues } from "@lichtblick/suite-base/util/equalJsonValues";
+
 import {
   CORE_UI_DOCUMENT_BYTES,
   CoreUiDocumentClient,
@@ -25,6 +27,17 @@ export const CORE_UI_DOCUMENT_FAMILIES = [
 ] as const;
 type CoreFamily = (typeof CORE_UI_DOCUMENT_FAMILIES)[number];
 type RecordValue = ManagedKey & { value: unknown; version: string };
+
+type PreparedChange =
+  | (ManagedKey & { delete: true })
+  | (ManagedKey & {
+      delete?: false;
+      value: unknown;
+      encodedBody: string;
+      expectedRevision?: string;
+    });
+
+const utf8Encoder = new TextEncoder();
 
 function identity(key: ManagedKey): string {
   return JSON.stringify([key.family, key.key])!;
@@ -73,6 +86,11 @@ export class CoreUiDocumentStore implements ManagedDocumentStorage {
     if (!this.#loaded) {
       throw new Error("Managed persistence has not loaded");
     }
+  }
+
+  public revision(family: ManagedFamily, key: string): string | undefined {
+    this.#assertLoaded();
+    return this.#records.get(identity({ family, key }))?.version;
   }
 
   public get<T>(family: ManagedFamily, key: string): T | undefined {
@@ -152,13 +170,14 @@ export class CoreUiDocumentStore implements ManagedDocumentStorage {
 
   #prepareChanges(
     input: readonly ManagedChange[] | (() => readonly ManagedChange[]),
-  ): ManagedChange[] {
+  ): PreparedChange[] {
     try {
       const inputChanges = typeof input === "function" ? input() : input;
       if (inputChanges.length === 0 || inputChanges.length > 256) {
         throw new Error("Managed batch must contain 1–256 changes");
       }
       const changes = JSON.parse(JSON.stringify(inputChanges)!) as ManagedChange[];
+      const prepared: PreparedChange[] = [];
       const unique = new Set<string>();
       for (const change of changes) {
         if (
@@ -174,6 +193,7 @@ export class CoreUiDocumentStore implements ManagedDocumentStorage {
         encodeCoreUiKey(change.key);
         unique.add(identity(change));
         if (change.delete === true) {
+          prepared.push({ family: change.family, key: change.key, delete: true });
           continue;
         }
         if (change.family === "layouts") {
@@ -185,15 +205,25 @@ export class CoreUiDocumentStore implements ManagedDocumentStorage {
             : change.family === "extensions"
               ? 256 * 1024
               : 64 * 1024;
-        const valueBytes = new TextEncoder().encode(JSON.stringify(change.value)).length;
-        const bodyBytes = new TextEncoder().encode(
-          JSON.stringify({ key: change.key, value: change.value }),
-        ).length;
+        const valueJson = JSON.stringify(change.value);
+        if (valueJson == undefined) {
+          throw new Error("Invalid managed batch change");
+        }
+        const valueBytes = utf8Encoder.encode(valueJson).length;
+        const encodedBody = `{"key":${JSON.stringify(change.key)},"value":${valueJson}}`;
+        const bodyBytes = utf8Encoder.encode(encodedBody).length;
         if (valueBytes > limit || bodyBytes > CORE_UI_DOCUMENT_BYTES) {
           throw new Error("Managed document size limit exceeded");
         }
+        prepared.push({
+          family: change.family,
+          key: change.key,
+          value: change.value,
+          encodedBody,
+          expectedRevision: change.expectedRevision,
+        });
       }
-      return changes;
+      return prepared;
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : String(error));
     }
@@ -226,6 +256,7 @@ export class CoreUiDocumentStore implements ManagedDocumentStorage {
 
   public async commit(
     input: readonly ManagedChange[] | (() => readonly ManagedChange[]),
+    acknowledge?: (key: ManagedKey, revision: string) => void,
   ): Promise<void> {
     this.#assertLoaded();
     if (this.#loading) {
@@ -251,23 +282,42 @@ export class CoreUiDocumentStore implements ManagedDocumentStorage {
       const changes = prepared ?? this.#prepareChanges(input);
       try {
         for (const change of changes) {
-          const expectedRevision = this.#records.get(identity(change))?.version ?? "0";
+          const record = this.#records.get(identity(change));
+          const expectedRevision = record?.version ?? "0";
           if (change.delete === true) {
             await this.client.delete(change.family, change.key, expectedRevision);
             this.#records.delete(identity(change));
           } else {
+            if (
+              change.expectedRevision != undefined &&
+              change.expectedRevision !== expectedRevision
+            ) {
+              throw new ManagedRequestError(
+                "The layout changed since this draft was opened",
+                "conflict",
+              );
+            }
+            // Compare the detached JSON values after earlier receipts have settled.
+            // Object key order is immaterial; array order and every persisted field count.
+            if (record && equalJsonValues(record.value, change.value)) {
+              acknowledge?.(change, record.version);
+              continue;
+            }
             const result = await this.client.put(
               change.family,
               change.key,
               change.value,
               expectedRevision,
+              change.encodedBody,
             );
             this.#records.set(identity(change), {
               family: change.family,
               key: change.key,
-              value: structuredClone(change.value),
+              // change.value is already a fresh detached JSON clone produced by #prepareChanges.
+              value: change.value,
               version: result.revision,
             });
+            acknowledge?.(change, result.revision);
           }
         }
       } catch (error) {

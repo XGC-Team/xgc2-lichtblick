@@ -181,6 +181,10 @@ describe("DynamicLineGeometry strip append", () => {
     // Create spare capacity so the append reuses every buffer.
     geometry.setPoints([...points, { x: 99, y: 99, z: 99 }], "strip");
     geometry.setPoints(points, "strip");
+    // Simulate WebGL uploading the base frame before the next append arrives.
+    data(geometry, "instanceStart").updateRange.count = -1;
+    data(geometry, "instanceDistanceStart").updateRange.count = -1;
+    data(geometry, "instanceColorStart").updateRange.count = -1;
     const attributes = attributeNames.map((name) => geometry.getAttribute(name));
     const colorBuffer = geometry.colorBuffer;
 
@@ -197,6 +201,7 @@ describe("DynamicLineGeometry strip append", () => {
 
     geometry.updateColors();
     expect(data(geometry, "instanceColorStart").updateRange).toEqual({ offset: 0, count: 32 });
+    data(geometry, "instanceColorStart").updateRange.count = -1;
     geometry.updateColors(3);
     expect(data(geometry, "instanceColorStart").updateRange).toEqual({ offset: 24, count: 8 });
     geometry.dispose();
@@ -226,7 +231,7 @@ describe("DynamicLineGeometry strip append", () => {
     geometry.dispose();
   });
 
-  it("chains consecutive appends across a growth step", () => {
+  it("chains consecutive appends across a growth step and unions pending ranges until GPU upload", () => {
     const geometry = new DynamicLineGeometry();
     geometry.setPoints(points, "strip");
     const grown5 = [...points, { x: 5, y: 5, z: 5 }];
@@ -236,8 +241,14 @@ describe("DynamicLineGeometry strip append", () => {
     geometry.appendPoints(grown6, 5);
     expect(geometry.getAttribute("instanceStart")).toBe(attribute);
     expect(geometry.instanceCount).toBe(5);
-    expect(data(geometry, "instanceStart").updateRange).toEqual({ offset: 24, count: 6 });
-    expectMatchesReference(geometry, grown6);
+    // Two appends before a GPU upload MUST union [18, 24) and [24, 30) -> [18, 30):
+    expect(data(geometry, "instanceStart").updateRange).toEqual({ offset: 18, count: 12 });
+    // Once WebGL uploads (resetting updateRange.count to -1), the next append uploads only its tail:
+    data(geometry, "instanceStart").updateRange.count = -1;
+    const grown7 = [...grown6, { x: 7, y: 2, z: 3 }];
+    geometry.appendPoints(grown7, 6);
+    expect(data(geometry, "instanceStart").updateRange).toEqual({ offset: 30, count: 6 });
+    expectMatchesReference(geometry, grown7);
     geometry.dispose();
   });
 

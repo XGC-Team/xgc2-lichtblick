@@ -7,11 +7,14 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { runInThisContext } from "node:vm";
+
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { SnackbarProvider, useSnackbar } from "notistack";
 import { useEffect } from "react";
 
 import { Condvar } from "@lichtblick/den/async";
+import { CurrentLayoutManagedSyncAdapter } from "@lichtblick/suite-base/components/CurrentLayoutManagedSyncAdapter";
 import { CurrentLayoutSyncAdapter } from "@lichtblick/suite-base/components/CurrentLayoutSyncAdapter";
 import {
   CurrentLayoutActions,
@@ -33,6 +36,15 @@ import {
   BUSY_POLLING_TIMEOUT_MS,
   MAX_SUPPORTED_LAYOUT_VERSION,
 } from "@lichtblick/suite-base/providers/CurrentLayoutProvider/constants";
+import LayoutManager from "@lichtblick/suite-base/services/LayoutManager/LayoutManager";
+import { CoreUiDocumentClient } from "@lichtblick/suite-base/services/persistence/CoreUiDocumentClient";
+import { CoreUiDocumentStore } from "@lichtblick/suite-base/services/persistence/CoreUiDocumentStore";
+import {
+  ManagedLayoutStorage,
+  managedLayoutKey,
+} from "@lichtblick/suite-base/services/persistence/ManagedLayoutStorage";
+import * as ManagedPersistence from "@lichtblick/suite-base/services/persistence/ManagedPersistence";
+import { CoreUiDocumentServer } from "@lichtblick/suite-base/services/persistence/test/CoreUiDocumentServer";
 import { ILayoutManager } from "@lichtblick/suite-base/services/ILayoutManager";
 import {
   discardXgc2DeferredView,
@@ -101,11 +113,13 @@ function renderTest({
   mockUserProfile,
   mockAppParameters = {},
   onLayoutVisible,
+  managed = false,
 }: {
   mockLayoutManager: ILayoutManager;
   mockUserProfile: UserProfileStorage;
   mockAppParameters?: Record<string, string>;
   onLayoutVisible?: (data: LayoutData) => void;
+  managed?: boolean;
 }) {
   const childMounted = new Condvar();
   const childMountedWait = childMounted.wait();
@@ -142,7 +156,7 @@ function renderTest({
                 <UserProfileStorageContext.Provider value={mockUserProfile}>
                   <CurrentLayoutProvider loaders={[]}>
                     {children}
-                    <CurrentLayoutSyncAdapter />
+                    {managed ? <CurrentLayoutManagedSyncAdapter /> : <CurrentLayoutSyncAdapter />}
                   </CurrentLayoutProvider>
                 </UserProfileStorageContext.Provider>
               </LayoutManagerContext.Provider>
@@ -156,6 +170,127 @@ function renderTest({
 }
 
 describe("CurrentLayoutProvider", () => {
+  it.each(["autosave", "outgoing checkpoint"])(
+    "a two-client %s 409 followed by navigation never PUTs the refused layout again",
+    async (firstSave) => {
+      // jsdom omits the Fetch response and structured clone primitives used by the in-memory server.
+      const web = runInThisContext("({ Headers, Response, structuredClone })") as Pick<
+        typeof globalThis,
+        "Headers" | "Response" | "structuredClone"
+      >;
+      const previous = Object.getOwnPropertyDescriptors(globalThis);
+      Object.assign(globalThis, web);
+      const server = new CoreUiDocumentServer();
+      const clientA = new CoreUiDocumentClient(server.fetch);
+      const clientB = new CoreUiDocumentClient(server.fetch);
+      const store = new CoreUiDocumentStore(clientA);
+      const storeB = new CoreUiDocumentStore(clientB);
+      const managedStore = jest
+        .spyOn(ManagedPersistence, "getManagedDocumentStore")
+        .mockReturnValue(store);
+      try {
+        const a = "draft-a" as LayoutID;
+        const b = "other-b" as LayoutID;
+        const layout = {
+          id: a,
+          name: "A",
+          permission: "CREATOR_WRITE" as const,
+          baseline: { data: TEST_LAYOUT, savedAt: undefined },
+          working: undefined,
+          syncInfo: undefined,
+        };
+        const key = managedLayoutKey("local", a);
+        await clientA.put("layouts", key, layout, "0");
+        await clientA.put(
+          "layouts",
+          managedLayoutKey("local", b),
+          { ...layout, id: b, name: "B" },
+          "0",
+        );
+        await Promise.all([store.bootstrap(), storeB.bootstrap()]);
+        const manager = new LayoutManager({
+          local: new ManagedLayoutStorage(store),
+          remote: undefined,
+        });
+        const profile = makeMockUserProfile();
+        profile.getUserProfile.mockResolvedValue({ currentLayoutId: a });
+        profile.setUserProfile.mockResolvedValue(undefined);
+        const { result } = renderTest({
+          mockLayoutManager: manager,
+          mockUserProfile: profile,
+          managed: true,
+        });
+        await waitFor(() =>
+          expect(result.current.layoutState.selectedLayout?.data).toEqual(TEST_LAYOUT),
+        );
+        const winner = { ...TEST_LAYOUT, globalVariables: { author: "B" } };
+        const other = new ManagedLayoutStorage(storeB);
+        await other.put("local", {
+          ...layout,
+          working: { data: winner, savedAt: undefined },
+        });
+        server.requests.length = 0;
+        act(() => {
+          result.current.actions.setGlobalVariables({ author: "A" });
+          if (firstSave === "outgoing checkpoint") result.current.actions.setSelectedLayoutId(b);
+        });
+        await waitFor(() => expect(store.state.error).toMatchObject({ code: "conflict" }), {
+          timeout: 5000,
+        });
+        const layoutPuts = () =>
+          server.requests.filter(
+            ({ options }) =>
+              options?.method === "PUT" && JSON.parse(String(options.body)).key === key,
+          );
+        expect(layoutPuts()).toHaveLength(1); // The refused original CAS.
+        act(() => {
+          result.current.actions.setGlobalVariables({
+            author: "A editing a refused draft",
+          });
+          result.current.actions.setSelectedLayoutId(b);
+        });
+        await waitFor(() =>
+          expect(result.current.layoutState.selectedLayout).toMatchObject({ id: b, loading: false }),
+        );
+        expect(layoutPuts()).toHaveLength(1);
+        act(() => {
+          result.current.actions.setSelectedLayoutId(a);
+        });
+        await waitFor(() => expect(result.current.layoutState.selectedLayout?.data).toEqual(winner));
+        expect(layoutPuts()).toHaveLength(1);
+        act(() =>
+          result.current.actions.setGlobalVariables({
+            author: "explicit new edit",
+          }),
+        );
+        await waitFor(() => expect(layoutPuts()).toHaveLength(2), {
+          timeout: 5000,
+        });
+        expect((await clientB.get("layouts", key))?.body.value).toMatchObject({
+          working: { data: { globalVariables: { author: "explicit new edit" } } },
+        });
+        // A later snapshot in this new session advances from its own previous receipt.
+        act(() => {
+          result.current.actions.setGlobalVariables({ author: "next local edit" });
+          result.current.actions.setSelectedLayoutId(b);
+        });
+        await waitFor(() => expect(result.current.layoutState.selectedLayout?.id).toBe(b));
+        expect(layoutPuts()).toHaveLength(3);
+        expect((await clientB.get("layouts", key))?.body.value).toMatchObject({
+          working: { data: { globalVariables: { author: "next local edit" } } },
+        });
+      } finally {
+        managedStore.mockRestore();
+        for (const key of Object.keys(web) as (keyof typeof web)[]) {
+          const descriptor = previous[key];
+          if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+          else Reflect.deleteProperty(globalThis, key);
+        }
+      }
+    },
+    15000,
+  );
+
   it("waits for the old working receipt before queued profile selections and preserves the camera draft", async () => {
     const manager = makeMockLayoutManager();
     const profile = makeMockUserProfile();
@@ -779,6 +914,26 @@ describe("CurrentLayoutProvider", () => {
       const lateImport = mergeManagedLayoutFromUrl(injectedLayout, parked, scope) as LayoutData;
       expect(lateImport.configById).toEqual(injectedLayout.configById);
       expect(takeXgc2DeferredView(scope, panelId)).toBeUndefined();
+    });
+
+    it("leaves the parked camera intact when switching away from an untouched managed preview", async () => {
+      const { manager, profile } = startupFixture("switch-preview", {
+        saved: true,
+      });
+      const { result } = renderTest({
+        mockLayoutManager: manager,
+        mockUserProfile: profile,
+      });
+      await waitFor(() => {
+        expect(result.current.layoutState.selectedLayout?.data).toBeDefined();
+      });
+      act(() => {
+        result.current.actions.setSelectedLayoutId(undefined);
+      });
+      await waitFor(() => {
+        expect(result.current.layoutState.selectedLayout).toBeUndefined();
+      });
+      expect(manager.updateLayout).not.toHaveBeenCalled();
     });
 
     it("keeps the injected default for an unsaved scope at first visibility and after late import", async () => {

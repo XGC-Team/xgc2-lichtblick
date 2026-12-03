@@ -268,10 +268,12 @@ export default class LayoutManager implements ILayoutManager {
     id,
     name,
     data,
+    expectedRevision,
   }: {
     id: LayoutID;
-    name: string | undefined;
-    data: LayoutData | undefined;
+    name?: string;
+    data?: LayoutData;
+    expectedRevision?: string;
   }): Promise<Layout> {
     const now = new Date().toISOString() as ISO8601Timestamp;
     const localLayout = await this.local.runExclusive(async (local) => await local.get(id));
@@ -329,19 +331,25 @@ export default class LayoutManager implements ILayoutManager {
 
       const result = await this.local.runExclusive(
         async (local) =>
-          await local.put({
-            ...localLayout,
-            name: name ?? localLayout.name,
-            working: newWorking,
+          await local.put(
+            {
+              ...localLayout,
+              name: name ?? localLayout.name,
+              working: newWorking,
 
-            // If the name is being changed, we will need to upload to the server with a new savedAt
-            baseline: isRename ? { ...localLayout.baseline, savedAt: now } : localLayout.baseline,
-            syncInfo: layoutIsShared(localLayout)
-              ? isRename
-                ? { status: "updated", lastRemoteSavedAt: localLayout.syncInfo?.lastRemoteSavedAt }
-                : localLayout.syncInfo
-              : undefined, // Personal layouts should NEVER have syncInfo
-          }),
+              // If the name is being changed, we will need to upload to the server with a new savedAt
+              baseline: isRename ? { ...localLayout.baseline, savedAt: now } : localLayout.baseline,
+              syncInfo: layoutIsShared(localLayout)
+                ? isRename
+                  ? {
+                      status: "updated",
+                      lastRemoteSavedAt: localLayout.syncInfo?.lastRemoteSavedAt,
+                    }
+                  : localLayout.syncInfo
+                : undefined, // Personal layouts should NEVER have syncInfo
+            },
+            expectedRevision == undefined ? undefined : { expectedRevision },
+          ),
       );
       this.notifyChangeListeners({ type: "change", updatedLayout: result });
       return result;

@@ -41,6 +41,7 @@ export class RenderableSphereList extends RenderableMarker {
 
   public override dispose(): void {
     this.#mesh.material.dispose();
+    this.#mesh.dispose();
   }
 
   public override update(newMarker: Marker, receiveTime: bigint | undefined): void {

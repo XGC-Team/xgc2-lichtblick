@@ -3,7 +3,7 @@
 
 import { LayoutID } from "../../context/CurrentLayoutContext";
 import { UserProfile } from "../../context/UserProfileStorageContext";
-import { ILayoutStorage, Layout, LayoutPutOptions } from "../ILayoutStorage";
+import { ILayoutStorage, Layout, LayoutPutOptions, layoutRevisions } from "../ILayoutStorage";
 import type { ManagedChange, ManagedDocumentStorage } from "./ManagedDocumentStore.types";
 import { getManagedDocumentStore } from "./ManagedPersistence";
 
@@ -12,6 +12,13 @@ export function managedLayoutKey(namespace: string, id: LayoutID): string {
 }
 export class ManagedLayoutStorage implements ILayoutStorage {
   public constructor(private store: ManagedDocumentStorage = getManagedDocumentStore()) {}
+  #remember(layout: Layout, revision: string): void {
+    layoutRevisions.set(layout, {
+      revision,
+      reloadAfterConflict: this.store.reloadAfterConflict?.bind(this.store),
+    });
+  }
+
   public async list(namespace: string): Promise<readonly Layout[]> {
     return this.#list(namespace);
   }
@@ -22,10 +29,17 @@ export class ManagedLayoutStorage implements ILayoutStorage {
         const identity: unknown = JSON.parse(key);
         return Array.isArray(identity) && identity.length === 2 && identity[0] === namespace;
       })
-      .map(({ value }) => value);
+      .map(({ value, version }) => {
+        if (this.store.revision) this.#remember(value, version);
+        return value;
+      });
   }
   public async get(namespace: string, id: LayoutID): Promise<Layout | undefined> {
-    return this.store.get<Layout>("layouts", managedLayoutKey(namespace, id));
+    const key = managedLayoutKey(namespace, id);
+    const layout = this.store.get<Layout>("layouts", key);
+    const revision = this.store.revision?.("layouts", key);
+    if (layout && revision != undefined) this.#remember(layout, revision);
+    return layout;
   }
   public async put(namespace: string, layout: Layout, options?: LayoutPutOptions): Promise<Layout> {
     await this.putLayouts(namespace, [layout], options);
@@ -39,20 +53,21 @@ export class ManagedLayoutStorage implements ILayoutStorage {
     if (layouts.length === 0) {
       throw new Error("Layout import requires a layout");
     }
-    await this.store.commit(() => {
+    const prepareChanges = (): ManagedChange[] => {
       const previousProfile = this.store.get<UserProfile>("profile", "user") ?? {};
       const profile =
         options?.activate === true
           ? { ...previousProfile, currentLayoutId: layouts.at(-1)!.id }
           : previousProfile;
       const changes: ManagedChange[] = [
-        ...layouts.map(
-          (layout): ManagedChange => ({
-            family: "layouts",
-            key: managedLayoutKey(namespace, layout.id),
-            value: layout,
-          }),
-        ),
+        ...layouts.map((layout): ManagedChange => ({
+          family: "layouts",
+          key: managedLayoutKey(namespace, layout.id),
+          value: layout,
+          ...(options?.expectedRevision == undefined
+            ? {}
+            : { expectedRevision: options.expectedRevision }),
+        })),
         ...(profile === previousProfile ||
         profile.currentLayoutId === previousProfile.currentLayoutId
           ? []
@@ -68,7 +83,18 @@ export class ManagedLayoutStorage implements ILayoutStorage {
           ),
       ];
       return changes;
-    });
+    };
+    if (this.store.revision) {
+      const byKey = new Map(
+        layouts.map((layout) => [managedLayoutKey(namespace, layout.id), layout]),
+      );
+      await this.store.commit(prepareChanges, ({ family, key }, revision) => {
+        const layout = family === "layouts" ? byKey.get(key) : undefined;
+        if (layout) this.#remember(layout, revision);
+      });
+    } else {
+      await this.store.commit(prepareChanges);
+    }
     return layouts;
   }
   public async delete(namespace: string, id: LayoutID): Promise<void> {

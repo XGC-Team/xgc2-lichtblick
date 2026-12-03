@@ -365,10 +365,12 @@ function buildAutoConnectScript(prefix) {
   const websocketPath = `${prefix === "/" ? "" : prefix}/ws`;
   return `<script>(function(){
     var current = new URL(window.location.href);
+    var protocol = current.protocol === "https:" ? "wss:" : "ws:";
+    var sessionUrl = new URL(protocol + "//" + current.host + ${JSON.stringify(websocketPath)}).href;
+    document.documentElement.dataset.xgc2ViewerSessionUrl = sessionUrl;
     if (!current.searchParams.has("ds")) {
-      var protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       current.searchParams.set("ds", "foxglove-websocket");
-      current.searchParams.set("ds.url", protocol + "//" + window.location.host + ${JSON.stringify(websocketPath)});
+      current.searchParams.set("ds.url", sessionUrl);
       window.history.replaceState(null, "", current.href);
     }
   })();</script>`;
@@ -935,6 +937,7 @@ async function main() {
       clientSocket,
       head,
       `${targetWs.protocol}//${targetWs.hostname}:${targetWs.port}${targetWs.path}`,
+      { maxPendingMessages: 512 },
     );
     proxies.add(proxy);
     clientSocket.once("close", () => proxies.delete(proxy));

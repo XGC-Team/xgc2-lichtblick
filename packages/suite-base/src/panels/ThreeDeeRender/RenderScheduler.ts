@@ -97,6 +97,10 @@ export class RenderScheduler {
     }
   }
 
+  public cancelPending(): void {
+    this.#cancelPendingFrame();
+  }
+
   public dispose(): void {
     this.#disposed = true;
     this.#cancelPendingFrame();

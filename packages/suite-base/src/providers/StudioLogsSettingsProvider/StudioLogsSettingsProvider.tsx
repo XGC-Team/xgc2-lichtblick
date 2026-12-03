@@ -22,8 +22,11 @@ function StudioLogsSettingsProvider(props: PropsWithChildren): React.JSX.Element
     createStudioLogsSettingsStore(studioLogsSettingsSavedState),
   );
 
-  // To avoid resetting effect below when the loaded state changes we use a ref for the loaded state
-  const savedStateRef = useRef<SavedLogSettings | undefined>(studioLogsSettingsSavedState);
+  // Track acknowledged and in-flight managed log settings separately so rejected commits
+  // are never treated as acknowledged and can be retried cleanly.
+  const acknowledgedRef = useRef<SavedLogSettings | undefined>(studioLogsSettingsSavedState);
+  const inFlightRef = useRef<SavedLogSettings | undefined>(undefined);
+  const initialLevel = useRef(studioLogsSettingsStore.getState().globalLevel);
 
   // Setup an interval to check for changes to the total number of logging channels
   //
@@ -33,7 +36,9 @@ function StudioLogsSettingsProvider(props: PropsWithChildren): React.JSX.Element
     const storeChannelsCount = studioLogsSettingsStore.getState().channels.length;
     const intervalHandle = setInterval(() => {
       if (storeChannelsCount !== Log.channels().length) {
-        setStudioLogsSettingsStore(createStudioLogsSettingsStore(savedStateRef.current));
+        setStudioLogsSettingsStore(
+          createStudioLogsSettingsStore(inFlightRef.current ?? acknowledgedRef.current),
+        );
       }
     }, 1000);
 
@@ -52,10 +57,28 @@ function StudioLogsSettingsProvider(props: PropsWithChildren): React.JSX.Element
         }
       }
       const settings = { globalLevel: value.globalLevel, disabledChannels };
-      savedStateRef.current = settings;
+      const baseline = inFlightRef.current ?? acknowledgedRef.current;
+      const baselineDisabled = new Set(baseline?.disabledChannels);
+      if (
+        (baseline?.globalLevel ?? initialLevel.current) === settings.globalLevel &&
+        baselineDisabled.size === disabledChannels.length &&
+        disabledChannels.every((name) => baselineDisabled.has(name))
+      ) {
+        return;
+      }
+      inFlightRef.current = settings;
       void documents
         .commit([{ family: "workspace", key: "log-settings", value: settings }])
+        .then(() => {
+          acknowledgedRef.current = settings;
+          if (inFlightRef.current === settings) {
+            inFlightRef.current = undefined;
+          }
+        })
         .catch((error: unknown) => {
+          if (inFlightRef.current === settings) {
+            inFlightRef.current = undefined;
+          }
           console.error(error);
         });
     });

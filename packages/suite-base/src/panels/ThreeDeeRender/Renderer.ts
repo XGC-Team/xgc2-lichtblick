@@ -266,6 +266,9 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   );
   // Assumed on screen until the owner reports otherwise (the offline renderer never does).
   #canvasVisibility: CanvasVisibility = "visible";
+  #awaitingPostClearFrame = false;
+  #lastWheelAt = -Infinity;
+  public settingsConsumerState: "active" | "idle" = "active";
   #disposed = false;
   #overviewCameraRequest: Immutable<CameraState> | undefined;
   #appliedCanvasSize = new THREE.Vector2();
@@ -392,6 +395,8 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
 
     // Throttled hover picking: perform GPU pick on mousemove at 10 Hz
     // Mouse position is emitted on every move for smooth tooltip following.
+    // Suppress synchronous gl.readPixels hover picks during drag, active wheel zoom,
+    // or layout-motion resize settling (which would also cancel #canvasResizeTimer).
     let hoverThrottleTimer: ReturnType<typeof setTimeout> | undefined;
     let isMouseDown = false;
     this.input.on("mousedown", () => {
@@ -400,8 +405,16 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     this.input.on("mouseup", () => {
       isMouseDown = false;
     });
+    this.input.on("wheel", () => {
+      this.#lastWheelAt = performance.now();
+    });
     this.input.on("mousemove", (cursorCoords) => {
-      if (isMouseDown || !this.#pickingEnabled) {
+      if (
+        isMouseDown ||
+        !this.#pickingEnabled ||
+        this.#canvasResizeTimer != undefined ||
+        performance.now() - this.#lastWheelAt < 250
+      ) {
         return;
       }
       this.emit("hoverMoved", cursorCoords, this);
@@ -652,6 +665,9 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     },
   ): void {
     this.#clearSubscriptionQueues();
+    if (this.#canvasVisibility === "hidden") {
+      this.#awaitingPostClearFrame = true;
+    }
     if (clearTransforms === true) {
       this.#clearTransformTree();
     }
@@ -1433,10 +1449,22 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     }
     this.#canvasVisibility = visibility;
     this.emit("canvasVisibilityChanged", visibility, this);
-    if (visibility === "visible") {
+    if (visibility === "hidden") {
+      this.#renderScheduler.cancelPending();
+    } else if (!this.#awaitingPostClearFrame) {
       // Paint the current state right away and resume deferred decodes.
+      // When a parked live view was just cleared while hidden, wait for the
+      // first post-resume frame instead of flashing an empty canvas.
       this.queueAnimationFrame();
     }
+  }
+
+  public setSettingsConsumerState(state: "active" | "idle"): void {
+    if (this.settingsConsumerState === state) {
+      return;
+    }
+    this.settingsConsumerState = state;
+    this.emit("settingsConsumerChanged", state, this);
   }
 
   public async settleVideoDecodes(): Promise<void> {
@@ -1471,6 +1499,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
       this.#seedConfiguredFrames();
       return;
     }
+    this.#awaitingPostClearFrame = false;
     // Resize immediately before painting, never in a separate observer/rAF turn:
     // changing canvas dimensions clears its drawing buffer.
     this.#applyCanvasSize();

@@ -126,12 +126,15 @@ export class FrameAxes extends SceneExtension<FrameAxisRenderable> {
     this.#linePickingMaterial = makeLinePickingMaterial(PICKING_LINE_SIZE, options);
 
     renderer.on("transformTreeUpdated", this.#handleTransformTreeUpdated);
+    renderer.on("settingsConsumerChanged", this.#handleSettingsConsumerChanged);
 
     this.#defaultRenderableSettings = { ...DEFAULT_SETTINGS, ...defaultRenderableSettings };
   }
 
   public override dispose(): void {
+    this.#throttledUpdateSettingsTree.cancel();
     this.renderer.off("transformTreeUpdated", this.#handleTransformTreeUpdated);
+    this.renderer.off("settingsConsumerChanged", this.#handleSettingsConsumerChanged);
     this.#lineMaterial.dispose();
     this.#linePickingMaterial.dispose();
     super.dispose();
@@ -257,7 +260,18 @@ export class FrameAxes extends SceneExtension<FrameAxisRenderable> {
     ];
   }
 
+  #handleSettingsConsumerChanged = (state: "active" | "idle"): void => {
+    if (state === "active") {
+      this.updateSettingsTree();
+    } else {
+      this.#throttledUpdateSettingsTree.cancel();
+    }
+  };
+
   #throttledUpdateSettingsTree = _.throttle(() => {
+    if (this.renderer.settingsConsumerState === "idle") {
+      return;
+    }
     this.updateSettingsTree();
     /**
      * Chose .5s because it gives better performance than .1s and doesn't feel sluggish.
@@ -275,9 +289,10 @@ export class FrameAxes extends SceneExtension<FrameAxisRenderable> {
     // Keep the material's `resolution` uniform in sync with the actual canvas size
     this.#lineMaterial.resolution = this.renderer.input.canvasSize;
 
-    // Update all the transforms settings nodes each frame since they contain
-    // fields that change when currentTime changes
-    this.#throttledUpdateSettingsTree();
+    // Update transforms settings nodes only while a settings consumer is actually open.
+    if (this.renderer.settingsConsumerState !== "idle") {
+      this.#throttledUpdateSettingsTree();
+    }
     // this.updateSettingsTree();
 
     super.startFrame(currentTime, renderFrameId, fixedFrameId);

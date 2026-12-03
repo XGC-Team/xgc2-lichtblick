@@ -17,6 +17,7 @@ import Logger from "@lichtblick/log";
 import { RenderState, VariableValue } from "@lichtblick/suite";
 import useShouldNotChangeOften from "@lichtblick/suite-base/hooks/useShouldNotChangeOften";
 import toggleSelectedPanel from "@lichtblick/suite-base/providers/CurrentLayoutProvider/toggleSelectedPanel";
+import type { LayoutDraftOrigin } from "@lichtblick/suite-base/services/ILayoutStorage";
 import { PanelConfig, PlaybackConfig, UserScripts } from "@lichtblick/suite-base/types/panels";
 
 import {
@@ -62,6 +63,7 @@ export type LayoutState = Readonly<{
         data: LayoutData | undefined;
         name?: string;
         edited?: boolean;
+        draftOrigin?: LayoutDraftOrigin;
       }
     | undefined;
 }>;

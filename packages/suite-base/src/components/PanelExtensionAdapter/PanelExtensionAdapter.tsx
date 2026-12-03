@@ -51,6 +51,7 @@ import {
   useSetHoverValue,
 } from "@lichtblick/suite-base/context/TimelineInteractionStateContext";
 import useGlobalVariables from "@lichtblick/suite-base/hooks/useGlobalVariables";
+import { isSnapshotStateSchema } from "@lichtblick/suite-base/players/FoxgloveWebSocketPlayer/snapshotFrameCoalescing";
 import { PLAYER_CAPABILITIES } from "@lichtblick/suite-base/players/constants";
 import {
   AdvertiseOptions,
@@ -325,20 +326,26 @@ function PanelExtensionAdapter(
 
     // tell the panel to render and lockout future renders until rendering is complete
     renderingRef.current = true;
+    let doneCalled = false;
+    const finishRender = () => {
+      if (doneCalled) {
+        return false;
+      }
+      doneCalled = true;
+      resumeFrame();
+      renderingRef.current = false;
+      return true;
+    };
     try {
       setError(undefined);
-      let doneCalled = false;
       renderFn(renderState, () => {
         // ignore any additional done calls from the panel
-        if (doneCalled) {
+        if (!finishRender()) {
           log.warn(`${panelId} called render done function twice`);
-          return;
         }
-        doneCalled = true;
-        resumeFrame();
-        renderingRef.current = false;
       });
     } catch (e: unknown) {
+      finishRender();
       const err = e as Error;
       setError(err);
     }
@@ -540,11 +547,12 @@ function PanelExtensionAdapter(
             return { topic: item.topic, preloadType };
           }
 
-          // Sampling is only allowed if the converter explicitly declares it supports
-          // latest-per-render-tick sampling.
-          // Native/direct paths are denied by default.
-          // If allowed, we set both the sampling request and the internal authorization bit.
-          // MessagePipeline merge logic strips sampling requests unless authorization is present.
+          // Sampling is allowed if:
+          // - On a converter path: the converter explicitly declares supportsLatestPerRenderTick.
+          // - On a native path: ONLY for complete-state snapshot schemas (SNAPSHOT_STATE_SCHEMAS).
+          // Non-snapshot native schemas (TF, markers, scene updates, plottable poses/scalars)
+          // remain denied by default, and MessagePipeline's needs-all veto still overrides
+          // whenever any lossless/history/filtered consumer shares the topic.
           const converter = getConverterForSubscription(
             item,
             topicToSchemaNameMap,
@@ -555,7 +563,7 @@ function PanelExtensionAdapter(
             item.convertTo == undefined ||
             (topicSchemaName != undefined && topicSchemaName === item.convertTo);
           const samplingAllowed = isNativePath
-            ? false
+            ? topicSchemaName != undefined && isSnapshotStateSchema(topicSchemaName)
             : converter?.supportsLatestPerRenderTick === true;
 
           return {

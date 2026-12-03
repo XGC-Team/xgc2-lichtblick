@@ -42,6 +42,18 @@ describe("obstacle visuals", () => {
     expect(overlay.customProgramCacheKey()).toBe("xgc2-obstacle-fill");
   });
 
+  it("renders the linear paper blue preset with its specified sRGB fill and edge colors", () => {
+    const blue: [number, number, number] = [0.0273, 0.2159, 0.6376];
+    const solid = createObstacleSolid([...blue, 1]);
+    const glass = createObstacleFill([...blue, 0.38]);
+    const edges = createObstacleEdges(createGeometry({ type: "box", size: [1, 1, 1] }), blue);
+
+    expect(solid.color.getHexString(THREE.SRGBColorSpace)).toBe("2e80d1");
+    expect(glass.color.getHexString(THREE.SRGBColorSpace)).toBe("2e80d1");
+    expect(glass.opacity).toBe(0.38);
+    expect(edges?.material.color.getHexString(THREE.SRGBColorSpace)).toBe("2161a0");
+  });
+
   it("renders the 3D pane as a matte lit solid without edge or ground overlays", () => {
     const solid = createObstacleSolid([...AMBER, 1]);
     expect(solid).toBeInstanceOf(THREE.MeshLambertMaterial);

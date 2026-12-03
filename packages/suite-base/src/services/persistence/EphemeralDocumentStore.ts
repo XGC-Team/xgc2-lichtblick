@@ -11,6 +11,7 @@ import type {
   ManagedFamily,
   ManagedKey,
 } from "./ManagedDocumentStore.types";
+import { ManagedRequestError } from "./ManagedDocumentStore.types";
 import { validateManagedLayout } from "./validateManagedLayout";
 
 type CoreFamily = (typeof CORE_UI_DOCUMENT_FAMILIES)[number];
@@ -84,6 +85,11 @@ export class EphemeralDocumentStore implements ManagedDocumentStorage {
     if (!this.#loaded) {
       throw new Error("Managed persistence has not loaded");
     }
+  }
+
+  public revision(family: ManagedFamily, key: string): string | undefined {
+    this.#assertLoaded();
+    return this.#records.get(identity({ family, key }))?.version;
   }
 
   public get<T>(family: ManagedFamily, key: string): T | undefined {
@@ -161,19 +167,30 @@ export class EphemeralDocumentStore implements ManagedDocumentStorage {
 
   public async commit(
     input: readonly ManagedChange[] | (() => readonly ManagedChange[]),
+    acknowledge?: (key: ManagedKey, revision: string) => void,
   ): Promise<void> {
     this.#assertLoaded();
     const changes = this.#prepareChanges(input);
     for (const change of changes) {
+      if (
+        change.expectedRevision != undefined &&
+        change.expectedRevision !== (this.revision(change.family, change.key) ?? "0")
+      ) {
+        throw new ManagedRequestError("The layout changed since this draft was opened", "conflict");
+      }
+    }
+    for (const change of changes) {
       if (change.delete === true) {
         this.#records.delete(identity(change));
       } else {
+        const version = String(this.#nextRevision++);
         this.#records.set(identity(change), {
           family: change.family,
           key: change.key,
           value: structuredClone(change.value),
-          version: String(this.#nextRevision++),
+          version,
         });
+        acknowledge?.(change, version);
       }
     }
     this.#notify();

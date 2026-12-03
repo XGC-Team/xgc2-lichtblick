@@ -8,6 +8,7 @@
 import * as _ from "lodash-es";
 import React, {
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -50,12 +51,18 @@ import {
 } from "@lichtblick/suite-base/components/EmbeddedWorkspaceBridge";
 import { useAnalytics } from "@lichtblick/suite-base/context/AnalyticsContext";
 import { useEmbeddedWorkspaceControls } from "@lichtblick/suite-base/context/EmbeddedWorkspaceControlsContext";
+import {
+  WorkspaceContext,
+  WorkspaceStoreSelectors,
+} from "@lichtblick/suite-base/context/Workspace/WorkspaceContext";
 import { DEFAULT_SCENE_EXTENSION_CONFIG } from "@lichtblick/suite-base/panels/ThreeDeeRender/SceneExtensionConfig";
 import {
   DEFAULT_FOLLOW_MODE,
   PANEL_STYLE,
   MAX_TRANSFORM_MESSAGES,
 } from "@lichtblick/suite-base/panels/ThreeDeeRender/constants";
+import { registerBeforeLayoutSwitchFlush } from "@lichtblick/suite-base/services/LayoutManager/layoutSaveCoordinator";
+import { setCameraEditPending } from "@lichtblick/suite-base/services/LayoutManager/pendingCameraEdits";
 import ThemeProvider from "@lichtblick/suite-base/theme/ThemeProvider";
 import {
   declaredXgc2RobotFrame,
@@ -68,6 +75,7 @@ import {
 
 import type { IRenderer, ImageModeConfig, RendererConfig, RendererSubscription } from "./IRenderer";
 import type { Path } from "./LayerErrors";
+import { ObstacleSceneExtension } from "./ObstacleScene/ObstacleSceneExtension";
 import type { PickedRenderable } from "./Picker";
 import { SELECTED_ID_VARIABLE } from "./Renderable";
 import { Renderer } from "./Renderer";
@@ -163,7 +171,7 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
       imageMode: (partialConfig?.imageMode ?? {}) as Partial<ImageModeConfig>,
     };
   });
-  const configRef = useLatest(config);
+  const configRef = useRef(config);
   const { cameraState } = config;
   // Original run-scoped overview only; live TF/camera tracking stays native.
   const [overviewCameraState] = useState(() => _.cloneDeep(config.cameraState) as CameraState);
@@ -189,6 +197,74 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
   const commandedCamera = useRef<{ renderer: IRenderer; target: CameraState }>();
   const rememberedWorld = useRef<CameraState>();
   const captureWorldAllowed = useRef(true);
+  const liveCameraRef = useRef<CameraState | undefined>(undefined);
+  const syncedCameraRef = useRef<CameraState | undefined>(undefined);
+  const cameraMoveDirtyRef = useRef(false);
+  const settledCommittedCameraRef = useRef<CameraState | undefined>(undefined);
+  const workspaceStore = useContext(WorkspaceContext);
+
+  // Save panel settings whenever they change
+  const throttledSave = useDebouncedCallback(
+    (newConfig: Immutable<RendererConfig>) => {
+      saveState(newConfig);
+    },
+    100,
+    { leading: false, trailing: true, maxWait: 1000 },
+  );
+
+  // Settle interactive 3D orbit/pan/zoom in RAM and commit at most ONE working-layout
+  // checkpoint after input goes quiet (>= 1500 ms) or on hide/unmount/layout-switch.
+  // No maxWait so continuous dragging emits zero React setConfig / layout deep-compares / Core PUTs.
+  const commitCameraSnapshotNow = useCallback(
+    (camera: CameraState) => {
+      if (_.isEqual(configRef.current.cameraState, camera)) {
+        return;
+      }
+      const nextConfig: Immutable<RendererConfig> = {
+        ...configRef.current,
+        cameraState: camera,
+      };
+      settledCommittedCameraRef.current = camera;
+      configRef.current = nextConfig;
+      setConfig(nextConfig);
+      throttledSave.cancel();
+      saveState(nextConfig);
+    },
+    [configRef, saveState, throttledSave],
+  );
+  const commitSettledCamera = useDebouncedCallback(
+    (camera: CameraState) => {
+      if (!cameraMoveDirtyRef.current) {
+        return;
+      }
+      commitCameraSnapshotNow(camera);
+      setCameraEditPending(cameraMoveDirtyRef, false);
+    },
+    1500,
+    { leading: false, trailing: true },
+  );
+  const flushSettledCameraNow = useCallback(() => {
+    commitSettledCamera.cancel();
+    if (!cameraMoveDirtyRef.current || !liveCameraRef.current) {
+      return;
+    }
+    const camera = liveCameraRef.current;
+    commitCameraSnapshotNow(camera);
+    setCameraEditPending(cameraMoveDirtyRef, false);
+  }, [commitCameraSnapshotNow, commitSettledCamera]);
+  useEffect(
+    () =>
+      registerBeforeLayoutSwitchFlush(() => {
+        flushSettledCameraNow();
+        throttledSave.flush();
+      }),
+    [flushSettledCameraNow, throttledSave],
+  );
+  const clearPendingCameraMove = useCallback(() => {
+    commitSettledCamera.cancel();
+    setCameraEditPending(cameraMoveDirtyRef, false);
+    liveCameraRef.current = undefined;
+  }, [commitSettledCamera]);
   const rememberWorld = useCallback(() => {
     const active = rendererRef.current;
     // A robot-local orbit must never overwrite global memory, even in follow-none mode.
@@ -245,8 +321,6 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     configRef,
     config.scene.transforms?.enablePreloading,
     config.scene.obstacleScene?.namespace,
-    obstacleSceneColor,
-    config.scene.obstacleScene?.opacity,
     customSceneExtensions,
     customCameraModels,
     interfaceMode,
@@ -254,6 +328,37 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     testOptions,
     displayTemporaryError,
   ]);
+
+  // Apply obstacle scene style overrides in-place without destroying & recreating Renderer.
+  useEffect(() => {
+    const extension = renderer?.sceneExtensions.get(ObstacleSceneExtension.extensionId);
+    if (extension instanceof ObstacleSceneExtension) {
+      extension.updateAppearance(
+        config.scene.obstacleScene?.color,
+        config.scene.obstacleScene?.opacity,
+      );
+    }
+  }, [renderer, obstacleSceneColor, config.scene.obstacleScene?.color, config.scene.obstacleScene?.opacity]);
+
+  // Keep FrameAxes and settings tree builders informed about whether the settings sidebar is open.
+  useEffect(() => {
+    if (!renderer?.setSettingsConsumerState) {
+      return;
+    }
+    if (!workspaceStore) {
+      renderer.setSettingsConsumerState("active");
+      return;
+    }
+    const sync = () => {
+      renderer.setSettingsConsumerState?.(
+        WorkspaceStoreSelectors.selectPanelSettingsOpen(workspaceStore.getState())
+          ? "active"
+          : "idle",
+      );
+    };
+    sync();
+    return workspaceStore.subscribe(sync);
+  }, [renderer, workspaceStore]);
 
   useEffect(() => {
     renderer?.setCustomCameraModels(customCameraModels);
@@ -283,11 +388,6 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
   const [parameters, setParameters] = useState<
     Immutable<Map<string, ParameterValue>> | undefined
   >();
-  const [currentFrameMessages, setCurrentFrameMessages] = useState<
-    ReadonlyArray<MessageEvent> | undefined
-  >();
-  const [currentTime, setCurrentTime] = useState<Time | undefined>();
-  const [didSeek, setDidSeek] = useState<boolean>(false);
   const [sharedPanelState, setSharedPanelState] = useState<undefined | Shared3DPanelState>();
   const [allFrames, setAllFrames] = useState<readonly MessageEvent[] | undefined>(undefined);
   const [isLoadingTransforms, setIsLoadingTransforms] = useState<boolean>(false);
@@ -295,11 +395,19 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
   const [reloadPreloadTrigger, setReloadPreloadTrigger] = useState<number>(0);
 
   const renderRef = useRef({ needsRender: false });
-  // Marks that the frame currently being processed resulted from a seek. On such frames the panel
-  // defers the frame barrier (`renderDone`) until any in-flight video decode has settled, so the
-  // player parks the cursor on the seek target until the frame is actually rendered.
-  const seekFrameRef = useRef(false);
-  const [renderDone, setRenderDone] = useState<(() => void) | undefined>();
+  const currentTimeRef = useRef<Time | undefined>(undefined);
+  const allFramesRef = useRef<readonly MessageEvent[] | undefined>(undefined);
+  allFramesRef.current = allFrames;
+  // Tracks any in-flight seek completion barrier so a superseding frame or unmount
+  // releases the previous barrier immediately instead of stalling the pipeline.
+  const pendingSeekCancelRef = useRef<(() => void) | undefined>(undefined);
+  // Tracks the last currentFrame batch delivered to each renderer instance so
+  // metadata-only onRender updates (theme, sharedPanelState, parameters) never replay
+  // an already-ingested telemetry batch.
+  const lastDeliveredFrameRef = useRef<{
+    renderer: IRenderer | undefined;
+    frame: readonly MessageEvent[] | undefined;
+  }>({ renderer: undefined, frame: undefined });
 
   const schemaSubscriptions = useRendererProperty(
     "schemaSubscriptions",
@@ -329,33 +437,50 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
         if (!newCameraState) {
           return;
         }
-        // This needs to be before `setConfig` otherwise flickering will occur during
+        const snapshot: CameraState = {
+          ...newCameraState,
+          target: [...newCameraState.target],
+          targetOffset: [...newCameraState.targetOffset],
+        };
+        syncedCameraRef.current = undefined;
+        liveCameraRef.current = snapshot;
+        setCameraEditPending(cameraMoveDirtyRef, true);
+        // Keep renderer.config.cameraState live in RAM so handleResize(), 2D polar lock,
+        // and settings edits never snap back to a stale pre-drag pose while persistence
+        // waits for the settled checkpoint.
+        renderer.config = {
+          ...renderer.config,
+          cameraState: snapshot,
+        };
+        // This needs to be before any state sync otherwise flickering will occur during
         // non-follow mode playback
         renderer.setCameraState(newCameraState);
-        setConfig((prevConfig) => ({
-          ...prevConfig,
-          cameraState: newCameraState,
-        }));
+        commitSettledCamera(snapshot);
 
-        if (config.scene.syncCamera === true) {
+        if (configRef.current.scene.syncCamera === true) {
           context.setSharedPanelState({
-            cameraState: newCameraState,
-            followMode: config.followMode,
+            cameraState: snapshot,
+            followMode: configRef.current.followMode,
             followTf: renderer.followFrameId,
           });
         }
       }
     };
     renderer?.addListener("cameraMove", listener);
-    return () => void renderer?.removeListener("cameraMove", listener);
+    return () => {
+      renderer?.removeListener("cameraMove", listener);
+      if (cameraMoveDirtyRef.current) {
+        flushSettledCameraNow();
+      }
+    };
   }, [
-    config.scene.syncCamera,
-    config.followMode,
+    configRef,
     context,
-    renderer?.followFrameId,
     renderer,
     discardDeferredView,
     rememberWorld,
+    commitSettledCamera,
+    flushSettledCameraNow,
   ]);
 
   // Handle user changes in the settings sidebar
@@ -366,16 +491,19 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
         renderer.settings.handleAction(action);
         const updatedCameraState = renderer.getCameraState();
         // Communicate camera changes from settings to the global state if syncing.
-        if (updatedCameraState !== initialCameraState && config.scene.syncCamera === true) {
-          context.setSharedPanelState({
-            cameraState: updatedCameraState,
-            followMode: config.followMode,
-            followTf: renderer.followFrameId,
-          });
+        if (!_.isEqual(updatedCameraState, initialCameraState)) {
+          clearPendingCameraMove();
+          if (config.scene.syncCamera === true) {
+            context.setSharedPanelState({
+              cameraState: updatedCameraState,
+              followMode: config.followMode,
+              followTf: renderer.followFrameId,
+            });
+          }
         }
       }
     },
-    [config.followMode, config.scene.syncCamera, context, renderer],
+    [clearPendingCameraMove, config.followMode, config.scene.syncCamera, context, renderer],
   );
 
   // Drawing and decoding require the canvas, host, and document to be visible.
@@ -400,6 +528,9 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     const visible =
       ioVisibleRef.current && hostVisibleRef.current && document.visibilityState !== "hidden";
     const current = rendererRef.current;
+    if (!visible && cameraMoveDirtyRef.current) {
+      flushSettledCameraNow();
+    }
     if (visible && current && needsLiveSceneReset.current) {
       // The live player released its subscriptions. A new cut must not reuse
       // old transforms or renderables for entities deleted during the park.
@@ -408,7 +539,7 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     }
     current?.setCanvasVisibility(visible ? "visible" : "hidden");
     parkedReporterRef.current?.setVisible(visible);
-  }, []);
+  }, [flushSettledCameraNow]);
   useEffect(() => {
     // Live events update drawing in every mode. Only an embedded panel seeds
     // from a host message that arrived before this effect subscribed; standalone
@@ -476,9 +607,31 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
   useRendererEvent("settingsTreeChange", updateSettingsTree, renderer);
 
   // Save the panel configuration when it changes
-  const updateConfig = useCallback((curRenderer: IRenderer) => {
-    setConfig(curRenderer.config);
-  }, []);
+  const updateConfig = useCallback(
+    (curRenderer: IRenderer) => {
+      let next = curRenderer.config;
+      const previous = configRef.current;
+      if (
+        (cameraMoveDirtyRef.current && next.cameraState === liveCameraRef.current) ||
+        next.cameraState === syncedCameraRef.current
+      ) {
+        // A topic or layer edit inherits the renderer's transient camera. Persist only the
+        // authored edit; a pending local orbit keeps its own settle timer.
+        next = { ...next, cameraState: previous.cameraState };
+      } else {
+        clearPendingCameraMove();
+        syncedCameraRef.current = undefined;
+      }
+      if (_.isEqual(previous, next)) {
+        return;
+      }
+      // A layout switch can flush in this event turn, before React renders the edit.
+      configRef.current = next;
+      setConfig(next);
+      throttledSave(next);
+    },
+    [clearPendingCameraMove, throttledSave],
+  );
   useRendererEvent("configChange", updateConfig, renderer);
 
   // Write to a global variable when the current selection changes
@@ -551,7 +704,12 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
   // automatically update the settings tree.
   useEffect(() => {
     if (renderer) {
-      renderer.config = config;
+      const preview = cameraMoveDirtyRef.current
+        ? liveCameraRef.current
+        : config.scene.syncCamera === true
+          ? syncedCameraRef.current
+          : undefined;
+      renderer.config = preview ? { ...config, cameraState: preview } : config;
       renderRef.current.needsRender = true;
     }
   }, [config, renderer]);
@@ -571,18 +729,10 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     }
   }, [context.dataSourceProfile, renderer]);
 
-  // Save panel settings whenever they change
-  const throttledSave = useDebouncedCallback(
-    (newConfig: Immutable<RendererConfig>) => {
-      saveState(newConfig);
-    },
-    100,
-    { leading: false, trailing: true, maxWait: 1000 },
-  );
-
   useEffect(() => {
-    throttledSave(config);
-  }, [config, throttledSave]);
+    // Keep initial normalization (including restored embedded follow settings).
+    throttledSave(configRef.current);
+  }, [throttledSave]);
 
   // Keep default panel title up to date with selected image topic in image mode
   useEffect(() => {
@@ -722,41 +872,98 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     reloadPreloadTrigger,
   ]);
 
-  // Establish a connection to the message pipeline with context.watch and context.onRender
+  // Establish a connection to the message pipeline with context.watch and context.onRender.
+  // Live frames are delivered imperatively into the active Renderer so steady-state 60 Hz
+  // telemetry triggers ZERO React re-renders while preserving seek-reset -> allFrames ->
+  // currentFrame ordering and the async seek video-decode barrier.
   useLayoutEffect(() => {
     context.onRender = (renderState: Immutable<RenderState>, done) => {
-      if (renderState.currentTime) {
-        setCurrentTime(renderState.currentTime);
+      let invoke: (() => void) | undefined = done;
+      const callOnce = () => {
+        if (invoke) {
+          invoke();
+          invoke = undefined;
+        }
+      };
+
+      try {
+        // Release any prior superseded seek barrier before processing the new frame.
+        if (pendingSeekCancelRef.current) {
+          pendingSeekCancelRef.current();
+          pendingSeekCancelRef.current = undefined;
+        }
+
+        if (renderState.currentTime) {
+          currentTimeRef.current = renderState.currentTime;
+        }
+
+        // Infrequent metadata updates still flow through React (React bails via Object.is when unchanged).
+        setColorScheme(renderState.colorScheme);
+        if (renderState.appSettings) {
+          const tz = renderState.appSettings.get(AppSetting.TIMEZONE);
+          setTimezone(typeof tz === "string" ? tz : undefined);
+        }
+        setTopics(renderState.topics);
+        setSharedPanelState(renderState.sharedPanelState as Shared3DPanelState);
+        setParameters(renderState.parameters);
+
+        const activeRenderer = rendererRef.current;
+        if (!activeRenderer) {
+          callOnce();
+          return;
+        }
+
+        let frameNeedsRender = false;
+        const effectiveTime = currentTimeRef.current;
+        if (effectiveTime != undefined) {
+          const newTimeNs = toNanoSec(effectiveTime);
+          const oldTimeNs = activeRenderer.currentTime;
+          activeRenderer.setCurrentTime(newTimeNs);
+          if (renderState.didSeek === true) {
+            activeRenderer.handleSeek(oldTimeNs, allFramesRef.current);
+            frameNeedsRender = true;
+          }
+          if (allFramesRef.current != undefined) {
+            if (activeRenderer.handleAllFramesMessages(allFramesRef.current)) {
+              frameNeedsRender = true;
+            }
+          }
+        }
+
+        const currentFrame = renderState.currentFrame;
+        const hasNewFrame =
+          currentFrame != undefined &&
+          (renderState.didSeek === true ||
+            lastDeliveredFrameRef.current.renderer !== activeRenderer ||
+            lastDeliveredFrameRef.current.frame !== currentFrame);
+        if (hasNewFrame) {
+          for (const message of currentFrame) {
+            activeRenderer.addMessageEvent(message);
+          }
+          lastDeliveredFrameRef.current = {
+            renderer: activeRenderer,
+            frame: currentFrame,
+          };
+          frameNeedsRender = true;
+        }
+
+        if (renderState.didSeek === true) {
+          // Drain subscription queues and start visible seek decodes (hidden seeks remain
+          // decode-free inside Renderer.#frameHandler) BEFORE awaiting settleVideoDecodes().
+          activeRenderer.animationFrame();
+          pendingSeekCancelRef.current = callOnce;
+          activeRenderer.settleVideoDecodes().then(callOnce, callOnce);
+          return;
+        }
+
+        if (frameNeedsRender) {
+          activeRenderer.queueThrottledAnimationFrame();
+        }
+        callOnce();
+      } catch (error) {
+        callOnce();
+        throw error;
       }
-
-      // Check if didSeek is set to true to reset the preloadedMessageTime and
-      // trigger a state flush in Renderer
-      if (renderState.didSeek === true) {
-        setDidSeek(true);
-        seekFrameRef.current = true;
-      }
-
-      // Set the done callback into a state variable to trigger a re-render
-      setRenderDone(() => done);
-
-      // Keep UI elements and the renderer aware of the current color scheme
-      setColorScheme(renderState.colorScheme);
-      if (renderState.appSettings) {
-        const tz = renderState.appSettings.get(AppSetting.TIMEZONE);
-        setTimezone(typeof tz === "string" ? tz : undefined);
-      }
-
-      // We may have new topics - since we are also watching for messages in
-      // the current frame, topics may not have changed
-      setTopics(renderState.topics);
-
-      setSharedPanelState(renderState.sharedPanelState as Shared3DPanelState);
-
-      // Watch for any changes in the map of observed parameters
-      setParameters(renderState.parameters);
-
-      // currentFrame has messages on subscribed topics since the last render call
-      setCurrentFrameMessages(renderState.currentFrame);
     };
 
     context.watch("colorScheme");
@@ -768,6 +975,13 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     context.watch("topics");
     context.watch("appSettings");
     context.subscribeAppSettings([AppSetting.TIMEZONE]);
+
+    return () => {
+      if (pendingSeekCancelRef.current) {
+        pendingSeekCancelRef.current();
+        pendingSeekCancelRef.current = undefined;
+      }
+    };
   }, [context, renderer]);
 
   useEffect(() => {
@@ -794,8 +1008,13 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
         }
       }
       if (shouldSubscribe) {
+        const topicSettings = config.topics[topic.name] as { decayTime?: number } | undefined;
+        const hasDecay =
+          typeof topicSettings?.decayTime === "number" && topicSettings.decayTime > 0;
+        const isSynchronizedImage =
+          interfaceMode === "image" && config.imageMode.synchronize === true;
         const sampling =
-          rendererSubscription.preload === true
+          rendererSubscription.preload === true || hasDecay || isSynchronizedImage
             ? undefined
             : { mode: "latest-per-render-tick" as const };
         newSubscriptions.push({
@@ -825,12 +1044,14 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     newSubscriptions.sort((a, b) => a.topic.localeCompare(b.topic));
     setTopicsToSubscribe((prev) => (_.isEqual(prev, newSubscriptions) ? prev : newSubscriptions));
   }, [
+    interfaceMode,
     topics,
     config.topics,
-    // Need to update subscriptions when imagemode topics change
-    // shouldSubscribe values will be re-evaluated
+    // Need to update subscriptions when imagemode topics or synchronization change
+    // shouldSubscribe and sampling values will be re-evaluated
     config.imageMode.calibrationTopic,
     config.imageMode.imageTopic,
+    config.imageMode.synchronize,
     schemaSubscriptions,
     topicSubscriptions,
     config.imageMode.annotations,
@@ -855,30 +1076,6 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     }
   }, [parameters, renderer]);
 
-  // Keep the renderer currentTime up to date and handle seeking
-  useEffect(() => {
-    const newTimeNs = currentTime ? toNanoSec(currentTime) : undefined;
-
-    /*
-     * NOTE AROUND SEEK HANDLING
-     * Seeking MUST be handled even if there is no change in current time.  When there is a subscription
-     * change while paused, the player goes into `seek-backfill` which sets didSeek to true.
-     *
-     * We cannot early return here when there is no change in current time due to that, otherwise it would
-     * handle seek next time the current time changes and clear the backfilled messages and transforms.
-     */
-    if (!renderer || newTimeNs == undefined) {
-      return;
-    }
-    const oldTimeNs = renderer.currentTime;
-
-    renderer.setCurrentTime(newTimeNs);
-    if (didSeek) {
-      renderer.handleSeek(oldTimeNs, allFrames);
-      setDidSeek(false);
-    }
-  }, [currentTime, renderer, didSeek, allFrames]);
-
   // Embedded waits for the host theme, then paints. Once that theme is applied, parking
   // only pauses drawing; it does not hide or unmount the canvas. Standalone stays visible.
   useLayoutEffect(() => {
@@ -900,34 +1097,25 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     renderer?.setMaxFrameRate(config.scene.maxFrameRate);
   }, [config.scene.maxFrameRate, renderer]);
 
-  // Handle preloaded messages and render a frame if new messages are available
-  // Should be called before `messages` is handled
+  // Handle asynchronously preloaded transform messages when allFrames updates
   useEffect(() => {
-    // we want didseek to be handled by the renderer first so that transforms aren't cleared after the cursor has been brought up
-    if (!renderer || !currentTime) {
+    if (!renderer || !currentTimeRef.current || !allFrames) {
       return;
     }
+    renderer.setCurrentTime(toNanoSec(currentTimeRef.current));
     const newMessagesHandled = renderer.handleAllFramesMessages(allFrames);
     if (newMessagesHandled) {
       renderRef.current.needsRender = true;
     }
-  }, [renderer, currentTime, allFrames]);
+  }, [renderer, allFrames]);
 
-  // Handle messages and render a frame if new messages are available
+  // Update the renderer when the authored camera changes
   useEffect(() => {
-    if (!renderer || !currentFrameMessages) {
+    if (settledCommittedCameraRef.current === cameraState) {
+      settledCommittedCameraRef.current = undefined;
       return;
     }
-
-    for (const message of currentFrameMessages) {
-      renderer.addMessageEvent(message);
-    }
-
-    renderRef.current.needsRender = true;
-  }, [currentFrameMessages, renderer]);
-
-  // Update the renderer when the camera moves
-  useEffect(() => {
+    clearPendingCameraMove();
     // Settings update renderer.config before this effect runs. getCameraState()
     // reads projection from that config, so equality does not prove the actual
     // camera was initialized (especially on the first switch to orthographic).
@@ -939,9 +1127,10 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
       renderer?.setCameraState(cameraState);
     }
     renderRef.current.needsRender = true;
-  }, [cameraState, renderer]);
+  }, [cameraState, clearPendingCameraMove, renderer]);
 
-  // Sync camera with shared state, if enabled.
+  // Sync camera with shared state, if enabled. Keep peer synchronization live in RAM
+  // without turning another panel's orbit into a layout authoring write.
   useEffect(() => {
     if (!renderer || sharedPanelState == undefined || config.scene.syncCamera !== true) {
       return;
@@ -957,12 +1146,13 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
       );
     } else {
       const newCameraState = sharedPanelState.cameraState;
+      syncedCameraRef.current = newCameraState;
+      renderer.config = {
+        ...renderer.config,
+        cameraState: newCameraState,
+      };
       renderer.setCameraState(newCameraState);
       renderRef.current.needsRender = true;
-      setConfig((prevConfig) => ({
-        ...prevConfig,
-        cameraState: newCameraState,
-      }));
       renderer.setCameraSyncError(undefined);
     }
   }, [
@@ -973,46 +1163,14 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     sharedPanelState,
   ]);
 
-  // Render a new frame if requested. Message-driven invalidations take the
-  // throttled queue so bursts coalesce and respect the configured frame-rate
-  // cap; resize, picking and other interactions flush immediately through
-  // their own paths.
+  // Render a new frame if requested by a config/prop-driven effect. Message-driven
+  // frames schedule directly inside context.onRender without going through React.
   useEffect(() => {
     if (renderer && renderRef.current.needsRender) {
       renderer.queueThrottledAnimationFrame();
       renderRef.current.needsRender = false;
     }
   });
-
-  // Invoke the done callback once the render is complete. On a seek frame, defer the callback
-  // until any in-flight video decode has settled so the player parks the cursor on the seek target
-  // until the frame is actually painted (matching the "stop, render, then resume" seek behavior),
-  // instead of resuming playback and racing the video forward to catch up. Steady-state frames
-  // invoke the callback immediately, leaving normal playback pacing unchanged.
-  useEffect(() => {
-    const done = renderDone;
-    if (!done) {
-      return;
-    }
-
-    if (!renderer || !seekFrameRef.current) {
-      done();
-      return;
-    }
-    seekFrameRef.current = false;
-
-    let invoke: (() => void) | undefined = done;
-    const callOnce = () => {
-      if (invoke) {
-        invoke();
-        invoke = undefined;
-      }
-    };
-    renderer.settleVideoDecodes().then(callOnce, callOnce);
-    // If a newer frame supersedes this one before the decode settles, release the barrier so the
-    // pipeline is never left waiting on a stale frame.
-    return callOnce;
-  }, [renderDone, renderer]);
 
   // Create a useCallback wrapper for adding a new panel to the layout, used to open the
   // "Raw Messages" panel from the object inspector
@@ -1205,6 +1363,7 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
       perspective: renderer.config.cameraState.perspective,
     } as CameraState;
     captureWorldAllowed.current = false;
+    clearPendingCameraMove();
     actionHandler({
       action: "update",
       payload: { input: "select", path: ["general", "followMode"], value: "follow-none" },
@@ -1224,6 +1383,7 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     renderer.setCameraState(overview);
   }, [
     actionHandler,
+    clearPendingCameraMove,
     overviewCameraState,
     renderer,
     rememberWorld,
@@ -1291,6 +1451,7 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
         rememberWorld();
       }
       captureWorldAllowed.current = false;
+      clearPendingCameraMove();
       commandedCamera.current = { renderer, target };
       renderer.updateConfig((draft) => {
         draft.followTf = followTf;
@@ -1310,6 +1471,7 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
       restoreScope,
       discardDeferredView,
       rememberWorld,
+      clearPendingCameraMove,
       overviewCameraState,
     ],
   );

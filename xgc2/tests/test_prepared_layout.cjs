@@ -36,6 +36,55 @@ test("obstacle geometry visibility is independent of scene binding and cloud top
   assert.ok(prepareLayout(mapViewInput(input)).layout.configById["3D!xgc2"].scene.obstacleScene);
 });
 
+test("optional obstacleSceneColor overrides 3D and AR obstacle color and rejects invalid RGBA tuples", () => {
+  const sceneFixture = fixtures.find((f) => f.input.parameters.sceneNamespace);
+  assert.ok(sceneFixture);
+
+  // Omitted / null leaves the default scene style untouched.
+  const omitted = structuredClone(sceneFixture.input);
+  assert.deepEqual(prepareLayout(mapViewInput(omitted)).layout.configById["3D!xgc2"].scene.obstacleScene, {
+    namespace: omitted.parameters.sceneNamespace,
+  });
+  omitted.parameters.obstacleSceneColor = null;
+  assert.deepEqual(prepareLayout(mapViewInput(omitted)).layout.configById["3D!xgc2"].scene.obstacleScene, {
+    namespace: omitted.parameters.sceneNamespace,
+  });
+
+  // Valid RGBA tuple overrides 3D color directly and scales AR glass alpha by 0.4.
+  const paperBlue = [0.0273, 0.2159, 0.6376, 1.0];
+  const colored = structuredClone(sceneFixture.input);
+  colored.parameters.obstacleSceneColor = [...paperBlue];
+  const colored3d = prepareLayout(mapViewInput(colored)).layout.configById["3D!xgc2"].scene.obstacleScene;
+  assert.deepEqual(colored3d, {
+    namespace: colored.parameters.sceneNamespace,
+    color: paperBlue,
+  });
+
+  const arFixture = fixtures.find((f) => f.input.layoutMode !== "3d");
+  assert.ok(arFixture);
+  const arColored = structuredClone(arFixture.input);
+  arColored.parameters.sceneNamespace = "/xgc_scene";
+  arColored.parameters.obstacleSceneVisible = true;
+  arColored.parameters.obstacleSceneColor = [...paperBlue];
+  const arLayout = prepareLayout(mapViewInput(arColored)).layout;
+  assert.deepEqual(arLayout.configById["3D!xgc2"].scene.obstacleScene, {
+    namespace: "/xgc_scene",
+    color: paperBlue,
+  });
+  assert.deepEqual(arLayout.configById["Image!xgc2-camera-ar"].scene.obstacleScene, {
+    namespace: "/xgc_scene",
+    opacity: 0.4,
+    color: [0.0273, 0.2159, 0.6376, 0.4],
+  });
+
+  // Invalid values are rejected cleanly.
+  for (const invalid of ["#0737a3", [0, 0.5, 1], [0, 0.5, 1, 1.5], [0, 0.5, -0.1, 1], [0, 0.5, Number.NaN, 1], [0, 0.5, 1, "1"]]) {
+    const bad = structuredClone(sceneFixture.input);
+    bad.parameters.obstacleSceneColor = invalid;
+    assert.throws(() => prepareLayout(mapViewInput(bad)), /invalid obstacleSceneColor/);
+  }
+});
+
 for (const f of fixtures) {
   test(`preserves the layout bytes of ${f.name}`, () => {
     const before = structuredClone(f.input);
@@ -230,6 +279,7 @@ test("3D only needs no camera, while every camera layout needs distinct explicit
   delete input.camera;
   assert.equal(prepareLayout(mapViewInput(input)).layout.layout, "3D!xgc2");
   for (const layoutMode of [
+    "camera-ar",
     "3d-camera-ar",
     "camera-ar-3d",
     "3d-above-camera-ar",
@@ -367,6 +417,24 @@ test("keeps the Fig. 11 display relay's native marker style", () => {
   );
 });
 
+test("the default UAV history palette follows the eight paper slots in numeric order", () => {
+  const input = structuredClone(fixtures[0].input);
+  const seed = input.robots[0];
+  const colors = ["#0072b2", "#1f7fb8", "#2d8875", "#009e73", "#56b4e9", "#3f7a2d", "#42647f", "#00659e"];
+  input.robots = colors.map((_, index) => {
+    const robot = structuredClone(seed);
+    robot.slotId = `uav${index + 1}`;
+    robot.namespace = `/${robot.slotId}`;
+    return robot;
+  }).reverse();
+  const { layout } = prepareLayout(mapViewInput(input));
+  for (const [index, color] of colors.entries()) {
+    const namespace = `/uav${index + 1}`;
+    const gradient = [color + "80", color + "ff"];
+    assert.deepEqual(layout.configById["3D!xgc2"].topics[namespace + "/path"].gradient, gradient);
+  }
+});
+
 test("history parameters keep the author path style and record the send ceiling", () => {
   const input = structuredClone(fixtures[0].input);
   const base = prepareLayout(mapViewInput(input));
@@ -377,21 +445,33 @@ test("history parameters keep the author path style and record the send ceiling"
     visible: true,
     type: "line",
     lineWidth: 0.04,
-    gradient: ["#f2003c80", "#f2003cff"],
+    gradient: ["#0072b280", "#0072b2ff"],
   });
   input.parameters = { historyLineWidth: 0.12 };
   const adjusted = prepareLayout(mapViewInput(input));
   assert.equal(adjusted.layout.configById["3D!xgc2"].topics["/uav1/path"].lineWidth, 0.12);
   input.robots[0].derived.visualization.pathLineWidthMeters = 0.05;
-  input.parameters = { historyMaxRateHz: 5, historyShowPoseAxes: true, historyLineWidth: 0.12 };
+  // Without explicit historyLineWidth, the robot asset's pathLineWidthMeters default is preserved.
+  input.parameters = { historyMaxRateHz: 5, historyShowPoseAxes: true };
+  const assetDefault = prepareLayout(mapViewInput(input));
+  assert.equal(assetDefault.parameters.historyMaxRateHz, 5);
+  assert.deepEqual(assetDefault.layout.configById["3D!xgc2"].topics["/uav1/path"], {
+    visible: true,
+    type: "line-axes",
+    lineWidth: 0.05,
+    axisScale: 0.15,
+    gradient: ["#0072b280", "#0072b2ff"],
+  });
+  // Explicit historyLineWidth in viewer parameters overrides robot pathLineWidthMeters cleanly.
+  input.parameters = { historyMaxRateHz: 5, historyShowPoseAxes: true, historyLineWidth: 0.012 };
   const shown = prepareLayout(mapViewInput(input));
   assert.equal(shown.parameters.historyMaxRateHz, 5);
   assert.deepEqual(shown.layout.configById["3D!xgc2"].topics["/uav1/path"], {
     visible: true,
     type: "line-axes",
-    lineWidth: 0.05,
+    lineWidth: 0.012,
     axisScale: 0.15,
-    gradient: ["#f2003c80", "#f2003cff"],
+    gradient: ["#0072b280", "#0072b2ff"],
   });
   assert.equal(shown.layout.configById["3D!xgc2"].topics["/xgc/display/uav1/path"], undefined);
   input.parameters = { historyVisible: false };
@@ -401,6 +481,50 @@ test("history parameters keep the author path style and record the send ceiling"
   );
   input.parameters = { historyMaxRateHz: 0 };
   assert.throws(() => prepareLayout(mapViewInput(input)), /historyMaxRateHz/);
+});
+
+test("optional historyColor mutes 3D and AR history trails and rejects invalid hex colors", () => {
+  const arFixture = fixtures.find((f) => f.input.layoutMode !== "3d");
+  assert.ok(arFixture);
+  const robot = arFixture.input.robots[0];
+  const arTopic =
+    robot.derived.visualization.sceneClass === "fs150"
+      ? `${robot.namespace}/ar_path`
+      : `${robot.namespace}/${robot.derived.visualization.pathTopic}`;
+  const threeTopic = `${robot.namespace}/${robot.derived.visualization.pathTopic}`;
+
+  // Omitted / null retains the per-robot palette gradient on both 3D and AR.
+  const omitted = structuredClone(arFixture.input);
+  const baseLayout = prepareLayout(mapViewInput(omitted)).layout;
+  omitted.parameters = { ...(omitted.parameters || {}), historyColor: null };
+  const nullLayout = prepareLayout(mapViewInput(omitted)).layout;
+  assert.deepEqual(nullLayout.configById["3D!xgc2"].topics[threeTopic].gradient, baseLayout.configById["3D!xgc2"].topics[threeTopic].gradient);
+  assert.deepEqual(nullLayout.configById["Image!xgc2-camera-ar"].topics[arTopic].gradient, baseLayout.configById["Image!xgc2-camera-ar"].topics[arTopic].gradient);
+
+  // Valid #rrggbb (normalized to lowercase) applies translucent 38..80 fade and explicit width on 3D + AR.
+  const muted = structuredClone(arFixture.input);
+  muted.robots[0].derived.visualization.pathLineWidthMeters = 0.05;
+  muted.parameters = { ...(muted.parameters || {}), historyColor: "#7A8B9C", historyLineWidth: 0.012 };
+  const prepared = prepareLayout(mapViewInput(muted));
+  assert.equal(prepared.parameters.historyColor, "#7a8b9c");
+  for (const [panelId, topicName] of [
+    ["3D!xgc2", threeTopic],
+    ["Image!xgc2-camera-ar", arTopic],
+  ]) {
+    assert.deepEqual(prepared.layout.configById[panelId].topics[topicName], {
+      visible: true,
+      type: "line",
+      lineWidth: 0.012,
+      gradient: ["#7a8b9c38", "#7a8b9c80"],
+    });
+  }
+
+  // Invalid historyColor inputs are rejected cleanly.
+  for (const invalid of ["", "#7a8", "#7a8b9c80", "grey", "7a8b9c", [0.5, 0.5, 0.5, 1], 123]) {
+    const bad = structuredClone(arFixture.input);
+    bad.parameters = { ...(bad.parameters || {}), historyColor: invalid };
+    assert.throws(() => prepareLayout(mapViewInput(bad)), /invalid historyColor/);
+  }
 });
 
 test("robotNamespace selects that robot palette and explicit color still wins", () => {
@@ -693,6 +817,48 @@ test("explicit initial world view frames content independently of the scientific
     input.parameters.initialViewBounds = invalid;
     assert.throws(make, /initialViewBounds/);
   }
+});
+
+test("camera-ar layoutMode produces a full-screen AR camera panel with zero 3D split", () => {
+  const arFixture = fixtures.find((f) => f.input.layoutMode !== "3d");
+  assert.ok(arFixture);
+  const input = structuredClone(arFixture.input);
+  input.layoutMode = "camera-ar";
+  input.parameters = {
+    ...input.parameters,
+    sceneNamespace: "/xgc_scene",
+    obstacleSceneVisible: true,
+    obstacleSceneColor: [0.0273, 0.2159, 0.6376, 1.0],
+    historyColor: "#5b8fb9",
+    historyLineWidth: 0.012,
+  };
+  const splitInput = structuredClone(input);
+  splitInput.layoutMode = "3d-above-camera-ar";
+
+  const arOnly = prepareLayout(mapViewInput(input)).layout;
+  const split = prepareLayout(mapViewInput(splitInput)).layout;
+
+  assert.equal(arOnly.layout, "Image!xgc2-camera-ar");
+  assert.deepEqual(Object.keys(arOnly.configById), ["Image!xgc2-camera-ar"]);
+  assert.equal(arOnly.configById["3D!xgc2"], undefined);
+
+  const panel = arOnly.configById["Image!xgc2-camera-ar"];
+  assert.deepEqual(panel, split.configById["Image!xgc2-camera-ar"]);
+  assert.equal(panel.imageMode.imageTopic, input.camera.imageTopic);
+  assert.equal(panel.imageMode.calibrationTopic, input.camera.infoTopic);
+  assert.deepEqual(panel.scene.obstacleScene, {
+    namespace: "/xgc_scene",
+    opacity: 0.4,
+    color: [0.0273, 0.2159, 0.6376, 0.4],
+  });
+  assert.equal(panel.topics["/xgc/scene_ar"].visible, true);
+  assert.equal(panel.topics["/xgc/world_boundary_walls_ar"].visible, true);
+  const pathTopic = Object.keys(panel.topics).find(
+    (name) => name.endsWith("/path") || name.endsWith("/ar_path"),
+  );
+  assert.ok(pathTopic, "expected robot AR path topic");
+  assert.deepEqual(panel.topics[pathTopic].gradient, ["#5b8fb938", "#5b8fb980"]);
+  assert.equal(panel.topics[pathTopic].lineWidth, 0.012);
 });
 
 test("stdin is one JSON object of at most 8 MiB", () => {

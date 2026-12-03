@@ -3,6 +3,9 @@
 
 import { CoreUiDocumentClient } from "./CoreUiDocumentClient";
 import { CoreUiDocumentStore } from "./CoreUiDocumentStore";
+import { ManagedDocumentStore, type ManagedTransport } from "./ManagedDocumentStore";
+import { ManagedRequestError } from "./ManagedDocumentStore.types";
+import { layoutRevisions } from "../ILayoutStorage";
 import { ManagedLayoutStorage, managedLayoutKey } from "./ManagedLayoutStorage";
 import { CoreUiDocumentServer } from "./test/CoreUiDocumentServer";
 import LayoutBuilder from "../../testing/builders/LayoutBuilder";
@@ -150,4 +153,80 @@ it("retains source layouts when a namespace import's active-pointer update confl
   ).rejects.toMatchObject({ code: "conflict" });
   expect(await storage.get("local", source.id)).toBeDefined();
   expect(store.get("profile", "user")).toEqual({ currentLayoutId: source.id, name: "other page" });
+});
+
+it("binds desktop drafts to read revisions across competing clients and queued same-store saves", async () => {
+  const original = LayoutBuilder.layout({ id: LayoutBuilder.layoutId("desktop-a") });
+  const key = managedLayoutKey("local", original.id);
+  let revision = 1;
+  let current = original;
+  let batches = 0;
+  const token = () => ({ database_id: "test", schema: "v1", revision: String(revision) });
+  const transport: ManagedTransport = async (request) => {
+    if (request.operation === "snapshot" && "families" in request) {
+      return {
+        token: token(),
+        records: request.families.includes("layouts")
+          ? [{ key, family: "layouts", version: String(revision), value: current }]
+          : [],
+      };
+    }
+    if (request.operation !== "batch" || request.changes.length !== 1)
+      throw new Error("Unexpected request");
+    ++batches;
+    const change = request.changes[0]!;
+    expect(Object.keys(change).sort()).toEqual(["expectedVersion", "family", "key", "value"]);
+    if (
+      change.expectedVersion !== String(revision) ||
+      request.expected.revision !== String(revision)
+    ) {
+      throw new ManagedRequestError("Desktop batch conflict", "conflict", "application_rejected");
+    }
+    ++revision;
+    current = change.value as typeof original;
+    return {
+      requestId: request.requestId,
+      token: token(),
+      durability: "sqlite-full",
+      versions: [{ key, family: "layouts", version: String(revision) }],
+    };
+  };
+  const first = new ManagedDocumentStore(transport);
+  const second = new ManagedDocumentStore(transport);
+  await Promise.all([first.bootstrap(), second.bootstrap()]);
+  const storage = new ManagedLayoutStorage(first);
+  const external = new ManagedLayoutStorage(second);
+  const loaded = (await storage.get("local", original.id))!;
+  const draft = layoutRevisions.get(loaded)!;
+  expect(draft.revision).toBe("1");
+  await external.put("local", { ...original, name: "winning client" }, { expectedRevision: "1" });
+  await expect(
+    storage.put("local", loaded, { expectedRevision: draft.revision }),
+  ).rejects.toMatchObject({ code: "conflict" });
+  await expect(storage.put("local", loaded)).rejects.toMatchObject({ code: "conflict" });
+  expect(batches).toBe(2);
+  await draft.reloadAfterConflict!();
+  const winner = (await storage.get("local", original.id))!;
+  expect(winner.name).toBe("winning client");
+  const ownBase = layoutRevisions.get(winner)!.revision;
+  expect(ownBase).toBe("2");
+  const edit = storage.put(
+    "local",
+    { ...winner, name: "own update" },
+    { expectedRevision: ownBase },
+  );
+  const obsolete = storage.put(
+    "local",
+    { ...winner, name: "obsolete edit" },
+    { expectedRevision: ownBase },
+  );
+  const [saved, refused] = await Promise.allSettled([edit, obsolete]);
+  expect(saved.status).toBe("fulfilled");
+  if (saved.status === "fulfilled") expect(layoutRevisions.get(saved.value)?.revision).toBe("3");
+  expect(refused).toMatchObject({
+    status: "rejected",
+    reason: { code: "conflict", outcome: "not_sent" },
+  });
+  expect(batches).toBe(3);
+  expect(current.name).toBe("own update");
 });

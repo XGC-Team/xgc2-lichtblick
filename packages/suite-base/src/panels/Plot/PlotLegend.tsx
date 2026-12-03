@@ -177,6 +177,12 @@ function PlotLegendComponent(props: Props): React.JSX.Element {
     }
   }, [showLegend, legendDisplay]);
 
+  const [previewSidebarDimension, setPreviewSidebarDimension] = useState<number | undefined>(
+    undefined,
+  );
+  const pendingSidebarDimensionRef = useRef<number | undefined>(undefined);
+  const effectiveSidebarDimension = previewSidebarDimension ?? sidebarDimension;
+
   const handlePointerMove = useCallback(
     (event: React.PointerEvent) => {
       if (legendDisplay === "floating" || event.buttons !== 1) {
@@ -191,22 +197,39 @@ function PlotLegendComponent(props: Props): React.JSX.Element {
         minLegendWidth,
         maxLegendWidth,
       );
-      saveConfig({ sidebarDimension: newDimension });
+      pendingSidebarDimensionRef.current = newDimension;
+      setPreviewSidebarDimension(newDimension);
     },
-    [legendDisplay, saveConfig],
+    [legendDisplay],
   );
 
   const handlePointerDown = useCallback(
     (event: React.PointerEvent) => {
       event.currentTarget.setPointerCapture(event.pointerId);
-      dragStart.current = { x: event.clientX, y: event.clientY, sidebarDimension };
+      const currentDim = pendingSidebarDimensionRef.current ?? sidebarDimension;
+      dragStart.current = { x: event.clientX, y: event.clientY, sidebarDimension: currentDim };
     },
     [sidebarDimension],
   );
 
-  const handlePointerUp = useCallback((event: React.PointerEvent) => {
-    event.currentTarget.releasePointerCapture(event.pointerId);
-  }, []);
+  const commitSidebarDimension = useCallback(() => {
+    const committed = pendingSidebarDimensionRef.current;
+    pendingSidebarDimensionRef.current = undefined;
+    setPreviewSidebarDimension(undefined);
+    if (committed != undefined && committed !== sidebarDimension) {
+      saveConfig({ sidebarDimension: committed });
+    }
+  }, [saveConfig, sidebarDimension]);
+
+  const handlePointerUp = useCallback(
+    (event: React.PointerEvent) => {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+      commitSidebarDimension();
+    },
+    [commitSidebarDimension],
+  );
 
   const savePaths = useCallback(
     (newPaths: PlotPath[]) => {
@@ -272,8 +295,8 @@ function PlotLegendComponent(props: Props): React.JSX.Element {
         <div
           className={classes.grid}
           style={{
-            height: legendDisplay === "top" ? Math.round(sidebarDimension) : undefined,
-            width: legendDisplay === "left" ? Math.round(sidebarDimension) : undefined,
+            height: legendDisplay === "top" ? Math.round(effectiveSidebarDimension) : undefined,
+            width: legendDisplay === "left" ? Math.round(effectiveSidebarDimension) : undefined,
           }}
         >
           {(paths.length === 0 ? [DEFAULT_PLOT_PATH] : paths).map((path, index) => (
@@ -299,6 +322,7 @@ function PlotLegendComponent(props: Props): React.JSX.Element {
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
           style={
             legendDisplay === "left"
               ? {

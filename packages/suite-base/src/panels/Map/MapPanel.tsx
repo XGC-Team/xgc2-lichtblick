@@ -123,6 +123,11 @@ function MapPanel(props: MapPanelProps): React.JSX.Element {
   const [previewTime, setPreviewTime] = useState<number | undefined>();
 
   const [currentMap, setCurrentMap] = useState<LeafMap | undefined>(undefined);
+  const programmaticViewRef = useRef(false);
+  const authoredViewportRef = useRef<Pick<Config, "center" | "zoomLevel">>({
+    center: config.center,
+    zoomLevel: config.zoomLevel,
+  });
 
   // Use a debounce and 0 refresh rate to avoid triggering a resize observation while handling
   // an existing resize observation.
@@ -142,7 +147,12 @@ function MapPanel(props: MapPanelProps): React.JSX.Element {
     // in the map's change callbacks to avoid a react error from calling setState
     // during a render.
     void { panelWidth, panelHeight };
-    currentMap?.invalidateSize();
+    programmaticViewRef.current = true;
+    try {
+      currentMap?.invalidateSize();
+    } finally {
+      programmaticViewRef.current = false;
+    }
   }, [panelWidth, panelHeight, currentMap]);
 
   // panel extensions must notify when they've completed rendering
@@ -384,7 +394,9 @@ function MapPanel(props: MapPanelProps): React.JSX.Element {
       return;
     }
 
-    const map = new LeafMap(mapContainerRef.current);
+    // The panel resize observer already invalidates the map. A second window resize
+    // listener would emit a delayed moveend outside the programmatic resize above.
+    const map = new LeafMap(mapContainerRef.current, { trackResize: false });
 
     // Remove default prefix from the attribution control
     map.attributionControl.setPrefix(false);
@@ -654,32 +666,54 @@ function MapPanel(props: MapPanelProps): React.JSX.Element {
     };
   }, [allNavMessages, currentMap, previewTime, topicLayers]);
 
-  // persist panel config on zoom changes
+  // Track programmatic setView calls (initial restore / topic-follow) so they never
+  // emit authored layout saves, and coalesce manual pan/zoom to moveend/zoomend.
+  const lastSavedViewportRef = useRef<{ lat: number; lon: number; zoomLevel: number } | undefined>(
+    undefined,
+  );
+
+  // persist panel config once manual pan/zoom settles
   useEffect(() => {
     if (!currentMap) {
       return;
     }
 
-    const moveChange = () => {
-      context.saveState({
-        center: { lat: currentMap.getCenter().lat, lon: currentMap.getCenter().lng },
-      });
+    const persistViewport = () => {
+      if (programmaticViewRef.current) {
+        return;
+      }
+      const nextCenter = currentMap.getCenter();
+      const nextZoom = currentMap.getZoom();
+      const prev = lastSavedViewportRef.current;
+      if (
+        prev?.lat === nextCenter.lat &&
+        prev.lon === nextCenter.lng &&
+        prev.zoomLevel === nextZoom
+      ) {
+        return;
+      }
+      lastSavedViewportRef.current = {
+        lat: nextCenter.lat,
+        lon: nextCenter.lng,
+        zoomLevel: nextZoom,
+      };
+      authoredViewportRef.current = {
+        center: { lat: nextCenter.lat, lon: nextCenter.lng },
+        zoomLevel: nextZoom,
+      };
+      context.saveState(authoredViewportRef.current);
     };
 
-    const zoomChange = () => {
-      context.saveState({ zoomLevel: currentMap.getZoom() });
-    };
-
-    currentMap.on("move", moveChange);
-    currentMap.on("zoom", zoomChange);
+    currentMap.on("moveend", persistViewport);
+    currentMap.on("zoomend", persistViewport);
     return () => {
-      currentMap.off("move", moveChange);
-      currentMap.off("zoom", zoomChange);
+      currentMap.off("moveend", persistViewport);
+      currentMap.off("zoomend", persistViewport);
     };
   }, [context, currentMap]);
 
   useEffect(() => {
-    context.saveState(config);
+    context.saveState({ ...config, ...authoredViewportRef.current });
   }, [context, config]);
 
   // we don't want to invoke filtering on every user map move so we rate limit to 100ms
@@ -718,7 +752,20 @@ function MapPanel(props: MapPanelProps): React.JSX.Element {
 
     // If center updates when following a topic we don't want to keep resetting the zoom.
     const zoom = didResetZoomRef.current ? currentMap?.getZoom() : (config.zoomLevel ?? 10);
-    currentMap?.setView([center.lat, center.lon], zoom);
+    if (currentMap) {
+      programmaticViewRef.current = true;
+      try {
+        currentMap.setView([center.lat, center.lon], zoom, { animate: false });
+        const appliedCenter = currentMap.getCenter();
+        lastSavedViewportRef.current = {
+          lat: appliedCenter.lat,
+          lon: appliedCenter.lng,
+          zoomLevel: currentMap.getZoom(),
+        };
+      } finally {
+        programmaticViewRef.current = false;
+      }
+    }
     didResetZoomRef.current = true;
   }, [center, config.zoomLevel, currentMap]);
 

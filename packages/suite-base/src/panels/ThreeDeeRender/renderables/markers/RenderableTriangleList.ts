@@ -21,8 +21,13 @@ const INVALID_POINT_ERR = "INVALID_POINT";
 
 const tempColor = { r: 0, g: 0, b: 0, a: 0 };
 
+function toNormalizedByte(value: number): number {
+  return Math.round(THREE.MathUtils.clamp(value, 0, 1) * 255);
+}
+
 export class RenderableTriangleList extends RenderableMarker {
   #mesh: THREE.Mesh<DynamicBufferGeometry, THREE.MeshStandardMaterial>;
+  #prevVertexCount = -1;
 
   public constructor(
     topic: string,
@@ -61,6 +66,7 @@ export class RenderableTriangleList extends RenderableMarker {
         `TRIANGLE_LIST: points is empty`,
       );
       this.#mesh.geometry.resize(0);
+      this.#prevVertexCount = 0;
       return;
     }
     if (vertexCount % 3 !== 0) {
@@ -90,6 +96,7 @@ export class RenderableTriangleList extends RenderableMarker {
     }
 
     const geometry = this.#mesh.geometry;
+    const sizeChanged = vertexCount !== this.#prevVertexCount;
     geometry.resize(vertexCount);
     if (!geometry.attributes.position) {
       geometry.createAttribute("position", Float32Array, 3);
@@ -103,9 +110,26 @@ export class RenderableTriangleList extends RenderableMarker {
 
     const vertices = geometry.attributes.position!;
     const colors = geometry.attributes.color!;
+    const posArr = vertices.array as Float32Array;
+    const colArr = colors.array as Uint8Array;
 
-    // Update position/color buffers with the new marker data
-    let dataChanged = false;
+    const hasVertexColors = marker.colors.length > 0;
+    let uniformR = 0;
+    let uniformG = 0;
+    let uniformB = 0;
+    let uniformA = 0;
+    if (!hasVertexColors) {
+      rgbaToLinear(tempColor, marker.color);
+      uniformR = toNormalizedByte(tempColor.r);
+      uniformG = toNormalizedByte(tempColor.g);
+      uniformB = toNormalizedByte(tempColor.b);
+      uniformA = toNormalizedByte(tempColor.a);
+    }
+
+    // Compare against the quantized Float32/Uint8 representations actually stored
+    // in the GPU buffers so identical repeated messages never falsely dirty geometry.
+    let positionsChanged = sizeChanged;
+    let colorsChanged = sizeChanged;
     for (let i = 0; i < vertexCount; i++) {
       const point = marker.points[i]!;
       if (!isPointValid(point)) {
@@ -116,30 +140,52 @@ export class RenderableTriangleList extends RenderableMarker {
         );
         continue;
       }
-      dataChanged =
-        dataChanged ||
-        vertices.getX(i) !== point.x ||
-        vertices.getY(i) !== point.y ||
-        vertices.getZ(i) !== point.z;
-      vertices.setXYZ(i, point.x, point.y, point.z);
+      const pIdx = i * 3;
+      const px = Math.fround(point.x);
+      const py = Math.fround(point.y);
+      const pz = Math.fround(point.z);
+      if (posArr[pIdx] !== px || posArr[pIdx + 1] !== py || posArr[pIdx + 2] !== pz) {
+        posArr[pIdx] = px;
+        posArr[pIdx + 1] = py;
+        posArr[pIdx + 2] = pz;
+        positionsChanged = true;
+      }
 
-      rgbaToLinear(tempColor, marker.colors[i] ?? marker.color);
-      dataChanged =
-        dataChanged ||
-        colors.getX(i) !== tempColor.r ||
-        colors.getY(i) !== tempColor.g ||
-        colors.getZ(i) !== tempColor.b ||
-        colors.getW(i) !== tempColor.a;
-      colors.setXYZW(i, tempColor.r, tempColor.g, tempColor.b, tempColor.a);
+      let cr = uniformR;
+      let cg = uniformG;
+      let cb = uniformB;
+      let ca = uniformA;
+      if (hasVertexColors) {
+        rgbaToLinear(tempColor, marker.colors[i] ?? marker.color);
+        cr = toNormalizedByte(tempColor.r);
+        cg = toNormalizedByte(tempColor.g);
+        cb = toNormalizedByte(tempColor.b);
+        ca = toNormalizedByte(tempColor.a);
+      }
+      const cIdx = i * 4;
+      if (
+        colArr[cIdx] !== cr ||
+        colArr[cIdx + 1] !== cg ||
+        colArr[cIdx + 2] !== cb ||
+        colArr[cIdx + 3] !== ca
+      ) {
+        colArr[cIdx] = cr;
+        colArr[cIdx + 1] = cg;
+        colArr[cIdx + 2] = cb;
+        colArr[cIdx + 3] = ca;
+        colorsChanged = true;
+      }
     }
 
-    if (dataChanged) {
-      // Explicitly tell three.js to send position and color buffers to the GPU
+    this.#prevVertexCount = vertexCount;
+    if (positionsChanged) {
       vertices.needsUpdate = true;
-      colors.needsUpdate = true;
-      // Build the vertex normal attribute from the position buffer (averaging face normals)
+      // Rebuild normals and bounds only when vertex positions or vertex count changed.
       geometry.computeVertexNormals();
       geometry.computeBoundingSphere();
+    }
+    if (colorsChanged) {
+      colors.needsUpdate = true;
     }
   }
 }

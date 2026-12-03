@@ -36,6 +36,8 @@ const CONSTRUCTORS = {
   [MarkerType.TRIANGLE_LIST]: RenderableTriangleList,
 };
 
+const MAX_POOLED_PER_TYPE = 64;
+
 /**
  * An object pool for RenderableMarker subclass objects.
  */
@@ -71,8 +73,10 @@ export class MarkerPool {
     const renderables = this.#renderablesByType.get(type);
     if (!renderables) {
       this.#renderablesByType.set(type, [renderable]);
-    } else {
+    } else if (renderables.length < MAX_POOLED_PER_TYPE) {
       renderables.push(renderable);
+    } else {
+      renderable.dispose();
     }
   }
 

@@ -130,6 +130,9 @@ export class ImageMode
   #dragStartPanOffset = new THREE.Vector2();
   #dragStartMouseCoords = new THREE.Vector2();
   #hasModifiedView = false;
+  #cachedImageModeConfigSource: Immutable<RendererConfig["imageMode"]> | undefined;
+  #cachedImageModeSettings: Immutable<ConfigWithDefaults> | undefined;
+  #lastAppliedCameraInfo: CameraInfo | undefined;
 
   public customCameraModels: CameraModelsMap;
 
@@ -745,7 +748,18 @@ export class ImageMode
   #handleCameraInfoChange = (cameraInfo: CameraInfo): void => {
     // Store the last camera info on each topic, when processing an image message we'll look up
     // the camera info by the info topic configured for the image
-    this.#updateCameraModel(cameraInfo);
+    const modelChanged = this.#updateCameraModel(cameraInfo);
+    const activeInfo = this.#cameraModel?.info;
+    const renderableSynced =
+      this.imageRenderable == undefined || this.imageRenderable.userData.cameraInfo === activeInfo;
+    if (
+      !modelChanged &&
+      activeInfo != undefined &&
+      this.#lastAppliedCameraInfo === activeInfo &&
+      renderableSynced
+    ) {
+      return;
+    }
     this.#updateViewAndRenderables();
   };
 
@@ -899,7 +913,14 @@ export class ImageMode
   }
 
   protected getImageModeSettings(): Immutable<ConfigWithDefaults> {
-    const config = { ...this.renderer.config.imageMode };
+    const rawConfig = this.renderer.config.imageMode;
+    if (
+      this.#cachedImageModeConfigSource === rawConfig &&
+      this.#cachedImageModeSettings != undefined
+    ) {
+      return this.#cachedImageModeSettings;
+    }
+    const config = { ...rawConfig };
 
     const colorMode =
       config.colorMode === "rgba-fields"
@@ -908,7 +929,10 @@ export class ImageMode
 
     // Ensures that no required fields are left undefined
     // rightmost values are applied last and have the most precedence
-    return _.merge({}, DEFAULT_IMAGE_CONFIG, { colorMode }, config);
+    const merged = _.merge({}, DEFAULT_IMAGE_CONFIG, { colorMode }, config);
+    this.#cachedImageModeConfigSource = rawConfig;
+    this.#cachedImageModeSettings = merged;
+    return merged;
   }
 
   /**
@@ -917,6 +941,7 @@ export class ImageMode
   #updateViewAndRenderables(): void {
     const cameraInfo = this.#cameraModel?.info;
     if (!this.#fallbackCameraModelActive() && !cameraInfo) {
+      this.#lastAppliedCameraInfo = undefined;
       this.renderer.settings.errors.add(
         CALIBRATION_TOPIC_PATH,
         MISSING_CAMERA_INFO,
@@ -938,19 +963,20 @@ export class ImageMode
         imageRenderable.setCameraModel(this.#cameraModel.model);
         imageRenderable.update();
       }
+      this.#lastAppliedCameraInfo = this.#cameraModel.info;
     }
   }
 
   /**
    * update this.cameraModel with a new model if the camera info has changed
    */
-  #updateCameraModel(newCameraInfo: CameraInfo) {
+  #updateCameraModel(newCameraInfo: CameraInfo): boolean {
     // If the camera info has not changed, we don't need to make a new model and can return the existing one
     const currentCameraInfo = this.#cameraModel?.info;
     const dataEqual = cameraInfosEqual(currentCameraInfo, newCameraInfo);
 
     if (dataEqual && currentCameraInfo != undefined) {
-      return;
+      return false;
     }
 
     const model = this.#getCameraModel(newCameraInfo);
@@ -961,7 +987,9 @@ export class ImageMode
         info: newCameraInfo,
       };
       this.#annotations.updateCameraModel(model);
+      return true;
     }
+    return false;
   }
 
   /**

@@ -1055,4 +1055,101 @@ describe("compiled model instances", () => {
     dispose();
     trim.mockRestore();
   });
+
+  it("diffs obstacles incrementally without rebuilding untouched meshes and skips no-op state poses", async () => {
+    const { extension, renderer, initial, dispose } = await setup({ whole: true });
+    const second = createObstacle("Arch", "arch-2");
+    second.pose = { position: [5, 0, 0], orientation: [0, 0, 0, 1] };
+    const twoObs: SceneEnvelope = {
+      ...initial,
+      revision: 2,
+      document: {
+        ...initial.document,
+        obstacles: [initial.document.obstacles[0]!, second],
+      },
+    };
+    attachCompiled(twoObs);
+    extension.session!.accept(twoObs);
+
+    const findRoot = (id: string) => {
+      let found: THREE.Object3D | undefined;
+      extension.traverse((obj) => {
+        if (!found && obj.userData.obstacleId === id && obj.parent?.userData.obstacleId !== id) {
+          found = obj;
+        }
+      });
+      return found;
+    };
+    const untouchedBefore = findRoot("arch-2");
+    expect(untouchedBefore).toBeDefined();
+
+    // Update arch-1 pose only -> arch-2 object reference MUST stay identical (no full rebuild):
+    const movedFirst = JSON.parse(JSON.stringify(twoObs)!) as SceneEnvelope;
+    movedFirst.revision = 3;
+    movedFirst.document.obstacles[0]!.pose = {
+      position: [2, 1, 0],
+      orientation: [0, 0, 0, 1],
+    };
+    attachCompiled(movedFirst);
+    extension.session!.accept(movedFirst);
+    expect(findRoot("arch-2")).toBe(untouchedBefore);
+
+    // Identical /xgc_scene/state replay does not schedule redundant frames:
+    const stateSub = extension
+      .getSubscriptions()
+      .find((s) => s.type === "topic" && s.topicName.endsWith("/state"));
+    expect(stateSub).toBeDefined();
+    const stateHandler = stateSub!.subscription.handler as (ev: unknown) => void;
+    const stateMsg = {
+      topic: "/xgc/scene/state",
+      receiveTime: { sec: 1, nsec: 0 },
+      message: {
+        epoch: movedFirst.epoch,
+        revision: movedFirst.revision,
+        obstacles: [
+          {
+            id: "arch-1",
+            pose: { position: { x: 2, y: 1, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+          },
+          {
+            id: "arch-2",
+            pose: { position: { x: 5, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+          },
+        ],
+      },
+    };
+    renderer.queueAnimationFrame.mockClear();
+    stateHandler(stateMsg);
+    const callsAfterFirst = renderer.queueAnimationFrame.mock.calls.length;
+    stateHandler({ ...stateMsg, receiveTime: { sec: 2, nsec: 0 } });
+    expect(renderer.queueAnimationFrame.mock.calls.length).toBe(callsAfterFirst);
+
+    // P1-8: Move arch-2 via live runtime /state, then start & cancel a drag on arch-1.
+    // arch-2 MUST retain its live runtime pose [9, 3, 0], NOT snap back to authored [5, 0, 0]!
+    stateHandler({
+      topic: "/xgc/scene/state",
+      receiveTime: { sec: 3, nsec: 0 },
+      message: {
+        epoch: movedFirst.epoch,
+        revision: movedFirst.revision,
+        obstacles: [
+          {
+            id: "arch-1",
+            pose: { position: { x: 2, y: 1, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+          },
+          {
+            id: "arch-2",
+            pose: { position: { x: 9, y: 3, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+          },
+        ],
+      },
+    });
+    expect(findRoot("arch-2")!.parent!.position.toArray()).toEqual([9, 3, 0]);
+    const controls = extension.children.find((child) => child instanceof TransformControls)!;
+    controls.dispatchEvent({ type: "dragging-changed", value: true } as never);
+    extension.cancelPreview();
+    expect(findRoot("arch-2")!.parent!.position.toArray()).toEqual([9, 3, 0]);
+
+    dispose();
+  });
 });

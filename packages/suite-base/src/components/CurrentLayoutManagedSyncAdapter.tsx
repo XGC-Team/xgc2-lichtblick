@@ -1,120 +1,140 @@
 // SPDX-FileCopyrightText: Copyright (C) 2023-2026 Bayerische Motoren Werke Aktiengesellschaft (BMW AG)<lichtblick@bmwgroup.com>
 // SPDX-License-Identifier: MPL-2.0
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useDebounce } from "use-debounce";
+import { useEffect, useRef } from "react";
 
 import {
+  type LayoutID,
   useCurrentLayoutActions,
   useCurrentLayoutSelector,
 } from "@lichtblick/suite-base/context/CurrentLayoutContext";
 import { useLayoutManager } from "@lichtblick/suite-base/context/LayoutManagerContext";
 import type { Layout } from "@lichtblick/suite-base/services/ILayoutStorage";
+import LayoutManager from "@lichtblick/suite-base/services/LayoutManager/LayoutManager";
+import { saveLayoutIfChanged } from "@lichtblick/suite-base/services/LayoutManager/layoutSaveCoordinator";
+import {
+  hasPendingCameraEdits,
+  subscribePendingCameraEdits,
+} from "@lichtblick/suite-base/services/LayoutManager/pendingCameraEdits";
 import { isLayoutEqual } from "@lichtblick/suite-base/services/LayoutManager/utils/isLayoutEqual";
 import { CoreUiDocumentStore } from "@lichtblick/suite-base/services/persistence/CoreUiDocumentStore";
 import { EphemeralDocumentStore } from "@lichtblick/suite-base/services/persistence/EphemeralDocumentStore";
 import { ManagedRequestError } from "@lichtblick/suite-base/services/persistence/ManagedDocumentStore.types";
+import { managedLayoutKey } from "@lichtblick/suite-base/services/persistence/ManagedLayoutStorage";
 import { getManagedDocumentStore } from "@lichtblick/suite-base/services/persistence/ManagedPersistence";
+
+const SETTLE_MS = 1500;
 
 export function CurrentLayoutManagedSyncAdapter(): null {
   const current = useCurrentLayoutSelector((state) => state.selectedLayout);
-  const [debounced] = useDebounce(current, 250, { maxWait: 500 });
   const { getCurrentLayoutState } = useCurrentLayoutActions();
   const manager = useLayoutManager();
   const store = getManagedDocumentStore();
-  const [state, setState] = useState(store.state);
-  const mounted = useRef(true);
-  const running = useRef(false);
-  const pending = useRef(new Map<string, NonNullable<typeof current>>());
-  const previous = useRef(current);
-  useEffect(() => {
-    mounted.current = true;
-    const drafts = pending.current;
-    return () => {
-      mounted.current = false;
-      drafts.clear();
-    };
-  }, []);
+  const cameraLayout = useRef<LayoutID>();
+  const lastFailure = useRef(store.state.error);
   useEffect(
     () =>
       store.subscribe(() => {
-        setState(store.state);
+        if (store.state.error) {
+          lastFailure.current = store.state.error;
+        }
       }),
     [store],
   );
-  const save = useCallback(async () => {
-    if (running.current) {
+  useEffect(() => {
+    if (current?.edited !== true || current.data == undefined || current.loading === true) {
       return;
     }
-    running.current = true;
-    const isActive = () => mounted.current;
-    try {
-      while (pending.current.size > 0 && isActive()) {
-        const selected = pending.current.values().next().value!;
-        pending.current.delete(selected.id);
-        if (!selected.data) {
-          continue;
-        }
-        const layout = await manager.getLayout(selected.id);
-        if (!isActive()) {
-          break;
-        }
-        if (!layout || isLayoutEqual(layout.working?.data ?? layout.baseline.data, selected.data)) {
-          continue;
-        }
-        await manager.updateLayout({ id: selected.id, data: selected.data });
-      }
-    } catch (error) {
-      pending.current.clear();
-      manager.setError(error instanceof Error ? error : new Error(String(error)));
-    } finally {
-      running.current = false;
-    }
-  }, [manager]);
-  useEffect(() => {
-    const last = previous.current;
-    previous.current = current;
-    if (last?.data && last.id !== current?.id) {
-      pending.current.set(last.id, last);
-      void save();
-    }
-  }, [current, save]);
-  useEffect(() => {
-    if (debounced?.data && getCurrentLayoutState().selectedLayout?.id === debounced.id) {
-      pending.current.set(debounced.id, debounced);
-    }
-    void save();
-  }, [debounced, getCurrentLayoutState, save]);
-  const unsubmitted = current?.data != undefined && current !== debounced;
-  const saved = store
-    .records<Layout>("layouts")
-    .find(({ value }) => value.id === current?.id)?.value;
-  const dirty =
-    current?.data != undefined &&
-    (!saved || !isLayoutEqual(saved.working?.data ?? saved.baseline.data, current.data));
+    const { id, data } = current;
+    const priorError = lastFailure.current;
+    let active = true;
+    // The provider checkpoints the outgoing draft before switching. A superseded
+    // timer or queued save must never overwrite that checkpoint or a later edit.
+    const isCurrent = () =>
+      active &&
+      getCurrentLayoutState().selectedLayout === current &&
+      lastFailure.current === priorError;
+    const timer = setTimeout(() => {
+      void saveLayoutIfChanged(manager, id, data, isCurrent, current.draftOrigin).catch((error: unknown) => {
+        manager.setError(error instanceof Error ? error : new Error(String(error)));
+      });
+    }, SETTLE_MS);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [current, getCurrentLayoutState, manager]);
   useEffect(() => {
     if (store instanceof EphemeralDocumentStore) {
       return;
     }
-    if (!dirty && !unsubmitted && state.pending === 0 && !state.error) {
-      return;
-    }
-    const guard = (event: BeforeUnloadEvent) => {
-      // A refused Core save reloads newer documents, including a partial batch.
-      if (
-        store instanceof CoreUiDocumentStore &&
-        store.state.pending === 0 &&
-        store.state.error instanceof ManagedRequestError &&
-        store.state.error.code === "conflict"
-      ) {
-        return;
+    const shouldGuardUnload = () => {
+      const selected = getCurrentLayoutState().selectedLayout;
+      if (hasPendingCameraEdits()) {
+        cameraLayout.current = selected?.id;
+        return true;
       }
-      event.preventDefault();
+      const { pending, error } = store.state;
+      if (pending > 0) {
+        return true;
+      }
+      // Recovery permits a page reload. A different document's conflict cannot
+      // acknowledge a staged camera in this layout.
+      const conflict =
+        store instanceof CoreUiDocumentStore &&
+        error instanceof ManagedRequestError &&
+        error.code === "conflict";
+      if (
+        selected?.edited &&
+        selected.data &&
+        (!conflict || cameraLayout.current === selected.id)
+      ) {
+        const saved =
+          store.get<Layout>(
+            "layouts",
+            managedLayoutKey(
+              LayoutManager.LOCAL_STORAGE_NAMESPACE,
+              selected.id,
+            ),
+          ) ??
+          store
+            .records<Layout>("layouts")
+            .find(({ value }) => value.id === selected.id)?.value;
+        if (
+          !saved ||
+          !isLayoutEqual(
+            saved.working?.data ?? saved.baseline.data,
+            selected.data,
+          )
+        ) {
+          return true;
+        }
+      }
+      cameraLayout.current = undefined;
+      return error != undefined && !conflict;
     };
-    window.addEventListener("beforeunload", guard);
+    const guard = (event: BeforeUnloadEvent) => {
+      if (shouldGuardUnload()) {
+        event.preventDefault();
+      }
+    };
+    const refresh = () => {
+      if (shouldGuardUnload()) {
+        window.addEventListener("beforeunload", guard);
+      } else {
+        window.removeEventListener("beforeunload", guard);
+      }
+    };
+    // The last moving panel may checkpoint before React renders the new layout.
+    // Read the synchronous provider snapshot and the store receipt at that edge.
+    const offCamera = subscribePendingCameraEdits(refresh);
+    const offStore = store.subscribe(refresh);
+    refresh();
     return () => {
+      offCamera();
+      offStore();
       window.removeEventListener("beforeunload", guard);
     };
-  }, [dirty, unsubmitted, state.pending, state.error, store]);
+  }, [current, getCurrentLayoutState, store]);
   return null;
 }

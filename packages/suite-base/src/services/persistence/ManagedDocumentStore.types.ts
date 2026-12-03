@@ -10,15 +10,24 @@ export type ManagedFamily =
   | "extensions"
   | "desktop";
 export type ManagedKey = { family: ManagedFamily; key: string };
-export type ManagedChange = ManagedKey & { value?: unknown; delete?: boolean };
+export type ManagedChange = ManagedKey & {
+  value?: unknown;
+  delete?: boolean;
+  expectedRevision?: string;
+};
 export type ManagedCommitState = { pending: number; error?: Error };
 
 export interface ManagedDocumentStorage {
   readonly state: ManagedCommitState;
   subscribe(listener: () => void): () => void;
+  revision?(family: ManagedFamily, key: string): string | undefined;
+  reloadAfterConflict?(): Promise<void>;
   get<T>(family: ManagedFamily, key: string): T | undefined;
   records<T>(family: ManagedFamily): readonly { key: string; value: T; version: string }[];
-  commit(input: readonly ManagedChange[] | (() => readonly ManagedChange[])): Promise<unknown>;
+  commit(
+    input: readonly ManagedChange[] | (() => readonly ManagedChange[]),
+    acknowledge?: (key: ManagedKey, revision: string) => void,
+  ): Promise<unknown>;
 }
 
 export class ManagedRequestError extends Error {

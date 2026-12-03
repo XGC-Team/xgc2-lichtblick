@@ -49,7 +49,7 @@ export type ManagedRequest =
       operation: "batch";
       expected: ManagedToken;
       requestId: string;
-      changes: (ManagedChange & { expectedVersion: string })[];
+      changes: (Omit<ManagedChange, "expectedRevision"> & { expectedVersion: string })[];
     }
   | { operation: "receipt"; requestId: string };
 export type ManagedTransport = (request: ManagedRequest) => Promise<unknown>;
@@ -141,6 +141,15 @@ export class ManagedDocumentStore {
       throw new Error("Managed persistence has not loaded");
     }
     return this.#token;
+  }
+  public revision(family: ManagedFamily, key: string): string | undefined {
+    this.#loaded();
+    return this.#records.get(identity({ family, key }))?.version;
+  }
+  public async reloadAfterConflict(): Promise<void> {
+    if (this.#state.error instanceof ManagedRequestError && this.#state.error.code === "conflict") {
+      await this.bootstrap();
+    }
   }
   public get<T>(family: ManagedFamily, key: string): T | undefined {
     this.#loaded();
@@ -368,6 +377,7 @@ export class ManagedDocumentStore {
   }
   public async commit(
     input: readonly ManagedChange[] | (() => readonly ManagedChange[]),
+    acknowledge?: (key: ManagedKey, revision: string) => void,
   ): Promise<ManagedBatchReceipt> {
     this.#loaded();
     if (this.#uncertain || this.#state.error) {
@@ -409,10 +419,17 @@ export class ManagedDocumentStore {
         operation: "batch",
         expected,
         requestId,
-        changes: changes.map((change) => ({
-          ...change,
-          expectedVersion: this.#records.get(identity(change))?.version ?? "0",
-        })),
+        changes: changes.map(({ expectedRevision, ...change }) => {
+          const expectedVersion = this.#records.get(identity(change))?.version ?? "0";
+          if (expectedRevision != undefined && expectedRevision !== expectedVersion) {
+            throw new ManagedRequestError(
+              "The layout changed since this draft was opened",
+              "conflict",
+              "not_sent",
+            );
+          }
+          return { ...change, expectedVersion };
+        }),
       };
       if (bytes(request) > 4 * 1024 * 1024) {
         throw new Error("Managed request size limit exceeded");
@@ -437,6 +454,7 @@ export class ManagedDocumentStore {
         throw error;
       }
       this.#apply(receipt, changes);
+      for (const key of receipt.versions) acknowledge?.(key, key.version);
       return receipt;
     });
     this.#tail = job.catch(() => undefined);

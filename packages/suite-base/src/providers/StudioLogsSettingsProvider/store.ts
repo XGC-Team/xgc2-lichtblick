@@ -63,8 +63,10 @@ function createStudioLogsSettingsStore(
   function regenerateChannels(
     get: () => IStudioLogsSettings,
     set: (partial: Partial<IStudioLogsSettings>) => void,
+    globalLevel?: LogLevel,
   ) {
-    const currentGlobalLevel = get().globalLevel;
+    const current = get();
+    const currentGlobalLevel = globalLevel ?? current.globalLevel;
     let didChange = false;
     for (const channel of channels) {
       const logChannels = channelByName.get(channel.name);
@@ -79,11 +81,12 @@ function createStudioLogsSettingsStore(
       }
     }
 
-    if (!didChange) {
-      return;
+    if (didChange || globalLevel != undefined) {
+      set({
+        globalLevel: currentGlobalLevel,
+        channels: didChange ? [...channels] : current.channels,
+      });
     }
-
-    set({ channels: [...channels] });
   }
 
   return createStore<IStudioLogsSettings>((set, get) => ({
@@ -101,8 +104,7 @@ function createStudioLogsSettingsStore(
         }
       }
 
-      set({ globalLevel: level });
-      regenerateChannels(get, set);
+      regenerateChannels(get, set, level);
     },
 
     enableChannel(name: string) {

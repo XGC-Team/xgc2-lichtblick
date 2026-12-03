@@ -171,6 +171,55 @@ it("evaluates queued profile merges after earlier writes have finished", async (
   });
 });
 
+it("skips identical acknowledged JSON across bootstrap, queued commits and mixed batches", async () => {
+  const server = new CoreUiDocumentServer();
+  const client = new CoreUiDocumentClient(server.fetch);
+  const store = new CoreUiDocumentStore(client);
+  const data = { configById: { panel: { __wrapped__: true, distance: 2, position: [1, 2] } } };
+  const layout = { id: "view", name: "view", permission: "CREATOR_WRITE", baseline: { data } };
+  const key = JSON.stringify(["local", layout.id])!;
+  await client.put("layouts", key, layout, "0");
+  await store.bootstrap();
+  server.requests.length = 0;
+  const change = { family: "layouts", key, value: layout } as const;
+  await store.commit([
+    {
+      ...change,
+      value: {
+        ...layout,
+        baseline: {
+          data: { configById: { panel: { position: [1, 2], distance: 2, __wrapped__: true } } },
+        },
+      },
+    },
+  ]);
+  expect(server.requests).toHaveLength(0);
+
+  const moved = {
+    ...change,
+    value: {
+      ...layout,
+      baseline: {
+        data: { configById: { panel: { distance: 2, position: [2, 1], __wrapped__: true } } },
+      },
+    },
+  };
+  const first = store.commit([moved]);
+  const duplicate = store.commit(() => [moved, { family: "workspace", key: "ui", value: false }]);
+  await Promise.all([first, duplicate]);
+  await store.commit([{ family: "workspace", key: "ui", value: false }]);
+  expect(
+    server.requests.map(({ url, options }) => [
+      options?.method,
+      url.searchParams.get("expectedRevision"),
+    ]),
+  ).toEqual([
+    ["PUT", "1"],
+    ["PUT", "0"],
+  ]);
+  expect(store.get("layouts", key)).toEqual(moved.value);
+});
+
 it("validates the entire plan before writing and leaves validation errors retryable", async () => {
   const server = new CoreUiDocumentServer();
   const store = new CoreUiDocumentStore(new CoreUiDocumentClient(server.fetch));

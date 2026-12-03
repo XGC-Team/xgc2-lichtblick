@@ -11,6 +11,7 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const vm = require("node:vm");
 
 const { startLauncher } = require("./launcher_fixture.cjs");
 const {
@@ -209,6 +210,39 @@ test("does not replace an explicit data source", () => {
   const script = buildAutoConnectScript("/");
   assert.match(script, /searchParams\.has\("ds"\)/);
   assert.match(script, /history\.replaceState/);
+});
+
+test("marks the viewer socket on first open, reload, and explicit source selection", () => {
+  for (const [page, prefix, socket] of [
+    ["http://localhost:42001/", "/", "ws://localhost:42001/ws"],
+    [
+      "https://station.example.test/custom/viewer/",
+      "/custom/viewer",
+      "wss://station.example.test/custom/viewer/ws",
+    ],
+  ]) {
+    const source = buildAutoConnectScript(prefix).slice("<script>".length, -"</script>".length);
+    function open(href) {
+      let selected = href;
+      const dataset = {};
+      const window = {
+        location: new URL(href),
+        history: {
+          replaceState: (_state, _title, value) => {
+            selected = value;
+          },
+        },
+      };
+      vm.runInNewContext(source, { URL, window, document: { documentElement: { dataset } } });
+      assert.equal(dataset.xgc2ViewerSessionUrl, socket);
+      return new URL(selected);
+    }
+    const opened = open(page);
+    assert.equal(opened.searchParams.get("ds.url"), socket);
+    assert.equal(open(opened.href).href, opened.href);
+    opened.searchParams.set("ds.url", "ws://operator.example.test/ws");
+    assert.equal(open(opened.href).href, opened.href);
+  }
 });
 
 test("reloads index.html after the webpack hash changes", () => {

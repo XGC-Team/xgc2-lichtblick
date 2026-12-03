@@ -1137,7 +1137,7 @@ export default class FoxgloveWebSocketPlayer implements Player {
       this.#topicsStatsChanged = false;
     }
 
-    const drained = this.#parsedMessages.drain();
+    const { values: drained, remaining } = this.#parsedMessages.drainBounded(512, 16 * 1024 * 1024);
     const messages: MessageEvent[] = [];
     for (const entry of drained) {
       if (!isDeferredSnapshotEvent(entry)) {
@@ -1154,7 +1154,7 @@ export default class FoxgloveWebSocketPlayer implements Player {
         });
       }
     }
-    return this.#listener({
+    const emitResult = this.#listener({
       name: this.#name,
       presence: this.#presence,
       progress: {},
@@ -1182,6 +1182,14 @@ export default class FoxgloveWebSocketPlayer implements Player {
         services: this.#advertisedServices,
       },
     });
+    if (remaining > 0) {
+      void emitResult.finally(() => {
+        if (!this.#closed && !this.#parked && this.#parsedMessages.getCount() > 0) {
+          this.#emitState();
+        }
+      });
+    }
+    return emitResult;
   });
 
   public setListener(listener: (arg0: PlayerState) => Promise<void>): void {
@@ -1222,7 +1230,25 @@ export default class FoxgloveWebSocketPlayer implements Player {
   }
 
   public setSubscriptions(subscriptions: SubscribePayload[]): void {
-    this.#snapshotCoalescingTopics = snapshotCoalescingTopics(subscriptions);
+    const prevSnapshotTopics = this.#snapshotCoalescingTopics;
+    const nextSnapshotTopics = snapshotCoalescingTopics(subscriptions);
+    this.#snapshotCoalescingTopics = nextSnapshotTopics;
+    let snapshotPolicyChanged = prevSnapshotTopics.size !== nextSnapshotTopics.size;
+    if (!snapshotPolicyChanged) {
+      for (const topic of nextSnapshotTopics) {
+        if (!prevSnapshotTopics.has(topic)) {
+          snapshotPolicyChanged = true;
+          break;
+        }
+      }
+    }
+    if (snapshotPolicyChanged) {
+      // Flush any pending deferred snapshots when a lossless consumer joins/leaves
+      // an already-subscribed topic so policy transitions take effect immediately.
+      if (this.#parsedMessages.getCount() > 0 && !this.#closed && !this.#parked) {
+        this.#emitState();
+      }
+    }
     const newTopics = new Set(subscriptions.map(({ topic }) => topic));
     if (
       newTopics.size !== this.#subscriptionTopics.size ||

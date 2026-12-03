@@ -97,6 +97,10 @@ export class LiveMessageQueue<T> {
     return plan.droppedEntries;
   }
 
+  public getCount(): number {
+    return this.#entryCount;
+  }
+
   public getSizeInBytes(): number {
     return this.#sizeInBytes;
   }
@@ -285,6 +289,33 @@ export class LiveMessageQueue<T> {
     return values;
   }
 
+  /**
+   * Drain up to `maxEntries` or `maxBytes` (always draining at least 1 entry if
+   * non-empty) so a large backlog cannot monopolize the browser main thread in a
+   * single emit turn.
+   */
+  public drainBounded(maxEntries: number, maxBytes: number): { values: T[]; remaining: number } {
+    const values: T[] = [];
+    let bytes = 0;
+    while (this.#head < this.#entries.length) {
+      const index = this.#head;
+      const entry = this.#entries[index];
+      if (entry == undefined) {
+        this.#head++;
+        continue;
+      }
+      if (values.length > 0 && (values.length >= maxEntries || bytes + entry.sizeInBytes > maxBytes)) {
+        break;
+      }
+      this.#head++;
+      this.#removeAt(index);
+      values.push(entry.value);
+      bytes += entry.sizeInBytes;
+    }
+    this.#compact();
+    return { values, remaining: this.#entryCount };
+  }
+
   /** Reset both queued data and dependency state, e.g. for a new connection or a time seek. */
   public clear(): void {
     this.#resetEntries();
@@ -411,100 +442,170 @@ export class LiveMessageQueue<T> {
     maximumSizeBytes: number,
     videoStreamsAwaitingRecovery: Set<string>,
   ): TrimPlan<T> {
+    // Use tombstone slots and monotonic scan cursors during trimming so eviction
+    // runs in O(N) instead of O(N^2) Array.prototype.splice shifts under bursts.
+    const slots: (LiveMessageQueueEntry<T> | undefined)[] = entries.slice();
     let droppedEntries = 0;
     let criticalEntriesDropped = 0;
     let sizeInBytes = initialSizeInBytes;
     const maximumSize = BigInt(maximumSizeBytes);
+    let replaceableCursor = 0;
+    let videoCursor = 0;
+    let normalProtectedCursor = 0;
+    let highProtectedCursor = 0;
+    let criticalProtectedCursor = 0;
     const removeAt = (index: number): void => {
-      const [removed] = entries.splice(index, 1);
+      const removed = slots[index];
       if (removed == undefined) {
         return;
       }
+      slots[index] = undefined;
       sizeInBytes -= BigInt(removed.sizeInBytes);
       droppedEntries++;
       if (removed.retention === "protected" && removed.protectedPriority === "critical") {
         criticalEntriesDropped++;
       }
     };
-    const removeWhere = (
-      predicate: (queued: LiveMessageQueueEntry<T>, index: number) => boolean,
-    ): void => {
-      for (let index = entries.length - 1; index >= 0; index--) {
-        if (predicate(entries[index]!, index)) {
-          removeAt(index);
+    let videoIndexBuilt = false;
+    const videoIndicesByKey = new Map<string, number[]>();
+    const latestRecoveryByKey = new Map<string, number>();
+    const ensureVideoIndex = (): void => {
+      if (videoIndexBuilt) {
+        return;
+      }
+      videoIndexBuilt = true;
+      for (let i = videoCursor; i < slots.length; i++) {
+        const entry = slots[i];
+        if (entry?.retention !== "video" || entry.key == undefined) {
+          continue;
+        }
+        let list = videoIndicesByKey.get(entry.key);
+        if (!list) {
+          list = [];
+          videoIndicesByKey.set(entry.key, list);
+        }
+        list.push(i);
+        if (entry.isVideoRecoveryPoint === true) {
+          latestRecoveryByKey.set(entry.key, i);
         }
       }
     };
 
     while (sizeInBytes > maximumSize) {
-      const replaceableIndex = entries.findIndex((entry) => entry.retention === "replaceable");
+      let replaceableIndex = -1;
+      while (replaceableCursor < slots.length) {
+        const candidate = slots[replaceableCursor];
+        if (candidate?.retention === "replaceable") {
+          replaceableIndex = replaceableCursor++;
+          break;
+        }
+        replaceableCursor++;
+      }
       if (replaceableIndex >= 0) {
         removeAt(replaceableIndex);
         continue;
       }
 
-      const oldestVideo = entries.find((entry) => entry.retention === "video");
-      if (oldestVideo?.key != undefined) {
-        const streamKey = oldestVideo.key;
-        const firstStreamIndex = entries.findIndex(
-          (entry) => entry.retention === "video" && entry.key === streamKey,
-        );
-        let latestRecoveryIndex = -1;
-        for (let i = firstStreamIndex + 1; i < entries.length; i++) {
-          const entry = entries[i]!;
-          if (
-            entry.retention === "video" &&
-            entry.key === streamKey &&
-            entry.isVideoRecoveryPoint === true
-          ) {
-            latestRecoveryIndex = i;
-          }
+      let firstStreamIndex = -1;
+      while (videoCursor < slots.length) {
+        const candidate = slots[videoCursor];
+        if (candidate?.retention === "video") {
+          firstStreamIndex = videoCursor;
+          break;
         }
+        videoCursor++;
+      }
+      const oldestVideo = firstStreamIndex >= 0 ? slots[firstStreamIndex] : undefined;
+      if (oldestVideo?.key != undefined) {
+        ensureVideoIndex();
+        const streamKey = oldestVideo.key;
+        const streamIndices = videoIndicesByKey.get(streamKey) ?? [];
+        const latestRecovery = latestRecoveryByKey.get(streamKey) ?? -1;
 
-        if (latestRecoveryIndex >= 0) {
+        if (latestRecovery > firstStreamIndex) {
           // A newer independently decodable GOP is already queued. Discard only older frames from
           // this stream and retain the recovery point plus every dependent frame after it.
-          removeWhere(
-            (entry, index) =>
-              index < latestRecoveryIndex && entry.retention === "video" && entry.key === streamKey,
-          );
+          const retained: number[] = [];
+          for (const idx of streamIndices) {
+            if (idx < latestRecovery) {
+              removeAt(idx);
+            } else if (slots[idx] != undefined) {
+              retained.push(idx);
+            }
+          }
+          videoIndicesByKey.set(streamKey, retained);
         } else {
           // There is no newer recovery point in the queue. Removing any one frame would invalidate
           // the remainder, so discard the complete queued chain and fail closed until the next
           // random-access frame carrying fresh decoder parameter sets.
-          removeWhere((entry) => entry.retention === "video" && entry.key === streamKey);
+          for (const idx of streamIndices) {
+            removeAt(idx);
+          }
+          videoIndicesByKey.delete(streamKey);
+          latestRecoveryByKey.delete(streamKey);
           videoStreamsAwaitingRecovery.add(streamKey);
         }
         continue;
       }
 
-      const normalProtectedIndex = entries.findIndex(
-        (entry) =>
-          entry.retention === "protected" &&
-          entry.protectedPriority !== "high" &&
-          entry.protectedPriority !== "critical",
-      );
+      let normalProtectedIndex = -1;
+      while (normalProtectedCursor < slots.length) {
+        const candidate = slots[normalProtectedCursor];
+        if (
+          candidate?.retention === "protected" &&
+          candidate.protectedPriority !== "high" &&
+          candidate.protectedPriority !== "critical"
+        ) {
+          normalProtectedIndex = normalProtectedCursor++;
+          break;
+        }
+        normalProtectedCursor++;
+      }
       if (normalProtectedIndex >= 0) {
         removeAt(normalProtectedIndex);
         continue;
       }
 
-      const highProtectedIndex = entries.findIndex(
-        (entry) => entry.retention === "protected" && entry.protectedPriority === "high",
-      );
+      let highProtectedIndex = -1;
+      while (highProtectedCursor < slots.length) {
+        const candidate = slots[highProtectedCursor];
+        if (candidate?.retention === "protected" && candidate.protectedPriority === "high") {
+          highProtectedIndex = highProtectedCursor++;
+          break;
+        }
+        highProtectedCursor++;
+      }
       if (highProtectedIndex >= 0) {
         removeAt(highProtectedIndex);
         continue;
       }
 
       // Only protocol-critical traffic remains. The hard bound takes precedence even here.
-      removeAt(0);
+      let criticalIndex = -1;
+      while (criticalProtectedCursor < slots.length) {
+        if (slots[criticalProtectedCursor] != undefined) {
+          criticalIndex = criticalProtectedCursor++;
+          break;
+        }
+        criticalProtectedCursor++;
+      }
+      if (criticalIndex < 0) {
+        break;
+      }
+      removeAt(criticalIndex);
+    }
+
+    const compacted: LiveMessageQueueEntry<T>[] = [];
+    for (const slot of slots) {
+      if (slot != undefined) {
+        compacted.push(slot);
+      }
     }
 
     return {
       criticalEntriesDropped,
       droppedEntries,
-      entries,
+      entries: compacted,
       sizeInBytes,
       videoStreamsAwaitingRecovery,
     };

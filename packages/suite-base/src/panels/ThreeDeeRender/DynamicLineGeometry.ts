@@ -111,16 +111,46 @@ export class DynamicLineGeometry extends LineGeometry {
       this.#markUpdated("instanceDistanceStart", first * 2, (count - first) * 2);
     }
 
-    // The box of an unchanged prefix plus a tail is the old box expanded by the
-    // new endpoints. Read them back from the float32 buffer (as a full recompute
-    // would) and include the connecting point: while it formed no segment
-    // (singleton input) it was never bounded. The sphere center follows the box
-    // center, so old radii do not transfer and a rescan is required.
+    // Expand the box by the newly appended endpoints. When the box center does not
+    // move, updating radius over only the appended endpoints is bit-exact and O(delta)
+    // (including points like (1,1,0) that leave AABB unchanged while growing radius).
+    // When the center shifts, recompute the exact sphere around the new box center.
+    const hadBounds = this.boundingBox != undefined && this.boundingSphere != undefined && first > 0;
+    let prevCenterX = 0;
+    let prevCenterY = 0;
+    let prevCenterZ = 0;
     const box = (this.boundingBox ??= new THREE.Box3());
+    if (hadBounds) {
+      box.getCenter(tempPoint);
+      prevCenterX = tempPoint.x;
+      prevCenterY = tempPoint.y;
+      prevCenterZ = tempPoint.z;
+    }
     for (let i = first * 6; i < count * 6; i += 3) {
       box.expandByPoint(tempPoint.fromArray(this.#positions, i));
     }
-    this.computeBoundingSphere();
+    const centerUnchanged =
+      hadBounds &&
+      (() => {
+        box.getCenter(tempPoint);
+        return (
+          tempPoint.x === prevCenterX && tempPoint.y === prevCenterY && tempPoint.z === prevCenterZ
+        );
+      })();
+    if (!centerUnchanged) {
+      this.computeBoundingSphere();
+    } else {
+      const sphere = this.boundingSphere!;
+      let radiusSquared = sphere.radius * sphere.radius;
+      for (let i = first * 6; i < count * 6; i += 3) {
+        tempPoint.fromArray(this.#positions, i);
+        const distSq = sphere.center.distanceToSquared(tempPoint);
+        if (distSq > radiusSquared) {
+          radiusSquared = distSq;
+        }
+      }
+      sphere.radius = Math.sqrt(radiusSquared);
+    }
   }
 
   /**
@@ -167,8 +197,17 @@ export class DynamicLineGeometry extends LineGeometry {
 
   #markUpdated(name: string, offset: number, count: number): void {
     const attribute = this.getAttribute(name) as THREE.InterleavedBufferAttribute;
-    attribute.data.updateRange.offset = offset;
-    attribute.data.updateRange.count = count;
+    const range = attribute.data.updateRange;
+    const activeLimit = this.instanceCount * attribute.data.stride;
+    if (range.count > 0) {
+      const start = Math.min(range.offset, offset);
+      const end = Math.min(activeLimit, Math.max(range.offset + range.count, offset + count));
+      range.offset = start;
+      range.count = Math.max(0, end - start);
+    } else {
+      range.offset = offset;
+      range.count = count;
+    }
     attribute.data.needsUpdate = true;
   }
 
@@ -184,6 +223,13 @@ export class DynamicLineGeometry extends LineGeometry {
     positionData.setUsage(THREE.DynamicDrawUsage);
     colorData.setUsage(THREE.DynamicDrawUsage);
     distanceData.setUsage(THREE.DynamicDrawUsage);
+    for (const buf of [positionData, colorData, distanceData]) {
+      (buf as THREE.InstancedInterleavedBuffer & { onUploadCallback: () => void }).onUploadCallback =
+        () => {
+          buf.updateRange.offset = 0;
+          buf.updateRange.count = -1;
+        };
+    }
     const attributes = {
       instanceStart: new THREE.InterleavedBufferAttribute(positionData, 3, 0),
       instanceEnd: new THREE.InterleavedBufferAttribute(positionData, 3, 3),

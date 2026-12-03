@@ -50,7 +50,16 @@ export type Layout = {
   syncInfo: LayoutSyncInfo | undefined;
 };
 
-export type LayoutPutOptions = { activate?: boolean; replaceIds?: readonly LayoutID[] };
+// Storage metadata belongs to the returned snapshot, never to the serialized layout.
+type LayoutSnapshot = { revision: string; reloadAfterConflict?: () => Promise<void> };
+export const layoutRevisions = new WeakMap<Layout, LayoutSnapshot>();
+export type LayoutDraftOrigin = LayoutSnapshot & { refused: boolean };
+
+export type LayoutPutOptions = {
+  activate?: boolean;
+  replaceIds?: readonly LayoutID[];
+  expectedRevision?: string;
+};
 
 export interface ILayoutStorage {
   list(namespace: string): Promise<readonly Layout[]>;

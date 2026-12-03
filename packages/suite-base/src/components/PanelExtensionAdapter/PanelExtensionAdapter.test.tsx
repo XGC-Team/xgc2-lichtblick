@@ -781,6 +781,54 @@ describe("PanelExtensionAdapter", () => {
     await sig;
   });
 
+  it("should authorize latest-per-render-tick on native SNAPSHOT_STATE_SCHEMAS while keeping non-snapshot native schemas lossless", async () => {
+    const sig = signal();
+    const initPanel = (context: PanelExtensionContext) => {
+      context.subscribe([
+        { topic: "/map_cloud", sampling: { mode: "latest-per-render-tick" } },
+        { topic: "/tf", sampling: { mode: "latest-per-render-tick" } },
+        { topic: "/markers", sampling: { mode: "latest-per-render-tick" } },
+      ]);
+    };
+
+    render(
+      <ThemeProvider isDark>
+        <MockPanelContextProvider>
+          <PanelSetup
+            fixture={{
+              topics: [
+                { name: "/map_cloud", schemaName: "sensor_msgs/PointCloud2" },
+                { name: "/tf", schemaName: "tf2_msgs/TFMessage" },
+                { name: "/markers", schemaName: "visualization_msgs/MarkerArray" },
+              ],
+              setSubscriptions: (_, payload) => {
+                if (payload.length === 0) {
+                  return;
+                }
+                expect(payload).toEqual([
+                  {
+                    topic: "/map_cloud",
+                    preloadType: "partial",
+                    samplingRequest: { mode: "latest-per-render-tick" },
+                    samplingAuthorized: true,
+                  },
+                  { topic: "/tf", preloadType: "partial" },
+                  { topic: "/markers", preloadType: "partial" },
+                ]);
+                sig.resolve();
+              },
+            }}
+          >
+            <PanelExtensionAdapter config={{}} saveConfig={() => {}} initPanel={initPanel} />
+          </PanelSetup>
+        </MockPanelContextProvider>
+      </ThemeProvider>,
+    );
+
+    await act(async () => undefined);
+    await sig;
+  });
+
   it("should disable sampling when convertTo resolves to the native topic schema", async () => {
     const sig = signal();
     const initPanel = (context: PanelExtensionContext) => {

@@ -402,12 +402,8 @@ describe("Urdfs screen-size LOD", () => {
       mediaType: "application/xml",
     };
     let resolveOld!: (asset: typeof tierAsset) => void;
-    let resolveCurrent!: (asset: typeof tierAsset) => void;
     const oldTier = new Promise<typeof tierAsset>((resolve) => {
       resolveOld = resolve;
-    });
-    const currentTier = new Promise<typeof tierAsset>((resolve) => {
-      resolveCurrent = resolve;
     });
     renderer.fetchAsset.mockImplementationOnce(async () => await oldTier);
     transformTree.addTransform("old/base_link", "world", 0n, translation(10, 0, 0));
@@ -415,19 +411,18 @@ describe("Urdfs screen-size LOD", () => {
     expect(urdfFetches(renderer.fetchAsset, URL_HIGH)).toBe(1);
 
     // The managed layer is reused with a new robot frame while its old LOD
-    // fetch is still in flight. Both requests target the same detail tier.
+    // fetch is still in flight. Both requests target the same detail tier and
+    // share one unprefixed tier fetch while binding isolated frame prefixes.
     (renderer.config.layers[instanceId] as LayerSettingsCustomUrdf).framePrefix = "current/";
     transformTree.removeTransform("old/base_link", "world", 0n);
     transformTree.addTransform("current/base_link", "world", 0n, translation(20, 0, 0));
     extension.startFrame(101n, "world", "world");
     await new Promise<void>((resolve) => nextTurn(resolve));
-    renderer.fetchAsset.mockImplementationOnce(async () => await currentTier);
     extension.startFrame(102n, "world", "world");
-    expect(urdfFetches(renderer.fetchAsset, URL_HIGH)).toBe(2);
+    expect(urdfFetches(renderer.fetchAsset, URL_HIGH)).toBe(1);
 
     resolveOld(tierAsset);
     await new Promise<void>((resolve) => nextTurn(resolve));
-    resolveCurrent(tierAsset);
     await extension.settleVideoDecodes();
     extension.startFrame(103n, "world", "world");
 
@@ -674,6 +669,38 @@ describe("Urdfs screen-size LOD", () => {
     expect(
       renderer.fetchAsset.mock.calls.filter(([url]) => String(url).includes("_lod")),
     ).toHaveLength(0);
+
+    extension.dispose();
+    modelCache.dispose();
+  });
+
+  it("shares one unprefixed tier fetch across multiple robots while keeping each robot's transforms strictly isolated", async () => {
+    const { extension, renderer, transformTree, modelCache } = setup({
+      robots: [
+        { id: "uav1", prefix: "uav1/", x: 10, lod: "high" },
+        { id: "uav2", prefix: "uav2/", x: 25, lod: "high" },
+      ],
+      withCamera: false,
+    });
+    await extension.settleVideoDecodes();
+    transformTree.addTransform("uav1/base_link", "world", 0n, translation(10, 0, 0));
+    transformTree.addTransform("uav2/base_link", "world", 0n, translation(25, 0, 0));
+
+    extension.startFrame(100n, "world", "world");
+    await extension.settleVideoDecodes();
+    extension.startFrame(101n, "world", "world");
+
+    // Two distinct prefixed robots share exactly ONE fetch+parse of the tier URL:
+    expect(urdfFetches(renderer.fetchAsset, URL_HIGH)).toBe(1);
+    // Each robot strictly resolves against its own prefixed transform with zero aliasing:
+    expect(slotPosition(meshSlot(extension, "uav1", "uav1/base_link")).x).toBeCloseTo(10);
+    expect(slotPosition(meshSlot(extension, "uav2", "uav2/base_link")).x).toBeCloseTo(25);
+    expect(
+      [...robot(extension, "uav1").userData.renderables.values()].map((c) => c.userData.frameId),
+    ).toContain("uav1/rotor_link");
+    expect(
+      [...robot(extension, "uav2").userData.renderables.values()].map((c) => c.userData.frameId),
+    ).toContain("uav2/rotor_link");
 
     extension.dispose();
     modelCache.dispose();

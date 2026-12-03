@@ -297,11 +297,12 @@ export class OccupancyGrids extends SceneExtension<OccupancyGridRenderable> {
     const resolution = occupancyGrid.info.resolution;
 
     if (width !== texture.image.width || height !== texture.image.height) {
-      // The image dimensions changed, regenerate the texture
+      // The image dimensions changed, regenerate the texture and keep display + picking in sync
       texture.dispose();
       texture = createTexture(occupancyGrid);
       renderable.userData.texture = texture;
       renderable.userData.material.map = texture;
+      renderable.userData.pickingMaterial.uniforms.map!.value = texture;
     }
 
     // Update the occupancy grid texture
@@ -370,6 +371,9 @@ const tempInvalidColor = { r: 0, g: 0, b: 0, a: 0 };
 const tempMinColor = { r: 0, g: 0, b: 0, a: 0 };
 const tempMaxColor = { r: 0, g: 0, b: 0, a: 0 };
 
+const tempPaletteLut = new Uint32Array(256);
+const tempPaletteRgba = new Uint8ClampedArray(tempPaletteLut.buffer);
+
 function updateTexture(
   texture: THREE.DataTexture,
   occupancyGrid: OccupancyGrid,
@@ -387,39 +391,43 @@ function updateTexture(
   srgbToLinearUint8(tempUnknownColor);
   srgbToLinearUint8(tempInvalidColor);
 
-  const data = occupancyGrid.data;
-  for (let i = 0; i < size; i++) {
-    const value = data[i]! | 0;
-    const offset = i * 4;
+  // Precompute all 256 signed int8 cell values (-128..127) into a packed RGBA32 LUT
+  // so the per-cell loop writes 1 uint32 per cell with exact Uint8ClampedArray parity,
+  // preserving linear minification filtering and picking alpha identically.
+  for (let byte = 0; byte < 256; byte++) {
+    const value = (byte << 24) >> 24;
+    const off = byte * 4;
     if (settings.colorMode === "custom") {
       if (value === -1) {
-        // Unknown (-1)
-        rgba[offset + 0] = tempUnknownColor.r;
-        rgba[offset + 1] = tempUnknownColor.g;
-        rgba[offset + 2] = tempUnknownColor.b;
-        rgba[offset + 3] = tempUnknownColor.a;
+        tempPaletteRgba[off + 0] = tempUnknownColor.r;
+        tempPaletteRgba[off + 1] = tempUnknownColor.g;
+        tempPaletteRgba[off + 2] = tempUnknownColor.b;
+        tempPaletteRgba[off + 3] = tempUnknownColor.a;
       } else if (value >= 0 && value <= 100) {
-        // Valid [0-100]
         const frac = value / 100;
-
-        rgba[offset + 0] = tempMinColor.r + (tempMaxColor.r - tempMinColor.r) * frac;
-        rgba[offset + 1] = tempMinColor.g + (tempMaxColor.g - tempMinColor.g) * frac;
-        rgba[offset + 2] = tempMinColor.b + (tempMaxColor.b - tempMinColor.b) * frac;
-        rgba[offset + 3] = tempMinColor.a + (tempMaxColor.a - tempMinColor.a) * frac;
+        tempPaletteRgba[off + 0] = tempMinColor.r + (tempMaxColor.r - tempMinColor.r) * frac;
+        tempPaletteRgba[off + 1] = tempMinColor.g + (tempMaxColor.g - tempMinColor.g) * frac;
+        tempPaletteRgba[off + 2] = tempMinColor.b + (tempMaxColor.b - tempMinColor.b) * frac;
+        tempPaletteRgba[off + 3] = tempMinColor.a + (tempMaxColor.a - tempMinColor.a) * frac;
       } else {
-        // Invalid (< -1 or > 100)
-        rgba[offset + 0] = tempInvalidColor.r;
-        rgba[offset + 1] = tempInvalidColor.g;
-        rgba[offset + 2] = tempInvalidColor.b;
-        rgba[offset + 3] = tempInvalidColor.a;
+        tempPaletteRgba[off + 0] = tempInvalidColor.r;
+        tempPaletteRgba[off + 1] = tempInvalidColor.g;
+        tempPaletteRgba[off + 2] = tempInvalidColor.b;
+        tempPaletteRgba[off + 3] = tempInvalidColor.a;
       }
     } else {
       paletteColorCached(tempColor, value, settings.colorMode);
-      rgba[offset + 0] = tempColor.r;
-      rgba[offset + 1] = tempColor.g;
-      rgba[offset + 2] = tempColor.b;
-      rgba[offset + 3] = tempColor.a * settings.alpha;
+      tempPaletteRgba[off + 0] = tempColor.r;
+      tempPaletteRgba[off + 1] = tempColor.g;
+      tempPaletteRgba[off + 2] = tempColor.b;
+      tempPaletteRgba[off + 3] = tempColor.a * settings.alpha;
     }
+  }
+
+  const data = occupancyGrid.data;
+  const dst32 = new Uint32Array(rgba.buffer, rgba.byteOffset, size);
+  for (let i = 0; i < size; i++) {
+    dst32[i] = tempPaletteLut[data[i]! & 0xff]!;
   }
 
   texture.needsUpdate = true;
