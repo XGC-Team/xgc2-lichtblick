@@ -1256,6 +1256,71 @@ it("uses the native MSE decoder for HTTP H264 while retaining the image renderab
   }
 });
 
+it("feeds the live HTTP camera without seeking and drops pending output when parked", async () => {
+  jest.clearAllMocks();
+  const bitmap = new ImageBitmap();
+  jest.spyOn(self, "createImageBitmap").mockResolvedValue(bitmap);
+  const liveRenderer: IRenderer = Object.assign(Object.create(mockRenderer) as IRenderer, {
+    liveImageStream: true,
+  });
+  const renderable = new ImageRenderable(
+    mockUserData.topic,
+    liveRenderer,
+    { ...mockUserData },
+  );
+  jest.spyOn(VideoPlayer, "IsSupported").mockReturnValue(false);
+  jest.spyOn(MediaSourceVideoPlayer, "IsSupported").mockReturnValue(true);
+  jest
+    .spyOn(MediaSourceVideoPlayer.prototype, "isInitialized")
+    .mockReturnValue(true);
+  jest
+    .spyOn(MediaSourceVideoPlayer.prototype, "init")
+    .mockResolvedValue(undefined);
+  const append = jest
+    .spyOn(MediaSourceVideoPlayer.prototype, "appendLive")
+    .mockResolvedValue();
+  const seek = jest.spyOn(MediaSourceVideoPlayer.prototype, "decode");
+  const reset = jest.spyOn(MediaSourceVideoPlayer.prototype, "resetForSeek");
+  const image: CompressedVideo = {
+    format: "h264",
+    timestamp: { sec: 42, nsec: 17 },
+    frame_id: "camera",
+    data: Uint8Array.from(
+      Buffer.from(
+        "000000016742c033da00f0010fa10000030001000003003c8f1832a00000000168ce0fc800000001658884",
+        "hex",
+      ),
+    ),
+  };
+  try {
+    renderable.setImage(image, 1280);
+    renderable.flushPendingDecodes();
+    await renderable.settleVideoDecodes();
+    expect(append).toHaveBeenCalledWith(
+      { data: image.data, timestampMicros: 0, type: "key" },
+      expect.any(Function),
+    );
+    expect(seek).not.toHaveBeenCalled();
+    expect(renderable.getVideoBufferStats().historyFrames).toBe(0);
+    expect(renderable.getDecodedImage()).toBeUndefined();
+
+    const present = append.mock.calls[0]![1];
+    const frame = createDecodedVideoFrame();
+    present(frame);
+    expect(renderable.getDecodedImage()).toBe(frame);
+    renderable.setCanvasVisibility("hidden");
+    expect(reset).toHaveBeenCalledTimes(1);
+
+    const stalled = createDecodedVideoFrame();
+    present(stalled);
+    expect(stalled.close).toHaveBeenCalledTimes(1);
+    expect(renderable.getDecodedImage()).toBe(frame);
+  } finally {
+    renderable.dispose();
+    jest.restoreAllMocks();
+  }
+});
+
 it("scans each live H.264 payload for its keyframe once", async () => {
   jest.clearAllMocks();
   jest.spyOn(self, "createImageBitmap").mockResolvedValue(new ImageBitmap());

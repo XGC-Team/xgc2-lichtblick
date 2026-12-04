@@ -222,6 +222,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
   // Are we connected to a ROS data source? Normalize coordinate frames if so by
   // stripping any leading "/" prefix. See `normalizeFrameId()` for details.
   public ros = false;
+  public readonly liveImageStream: boolean;
 
   #picker: Picker;
   #selectionBackdropScene: THREE.Scene;
@@ -300,6 +301,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     canvas: HTMLCanvasElement;
     config: Immutable<RendererConfig>;
     interfaceMode: InterfaceMode;
+    liveImageStream?: boolean;
     sceneExtensionConfig: SceneExtensionConfig;
     customCameraModels: CameraModelsMap;
     fetchAsset: BuiltinPanelExtensionContext["unstable_fetchAsset"];
@@ -313,6 +315,8 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     THREE.Object3D.DEFAULT_UP = new THREE.Vector3(0, 0, 1);
 
     const interfaceMode = (this.interfaceMode = args.interfaceMode);
+    this.liveImageStream =
+      interfaceMode === "image" && args.liveImageStream === true;
     const canvas = (this.#canvas = args.canvas);
     const config = (this.config = args.config);
     this.setMaxFrameRate(config.scene.maxFrameRate);

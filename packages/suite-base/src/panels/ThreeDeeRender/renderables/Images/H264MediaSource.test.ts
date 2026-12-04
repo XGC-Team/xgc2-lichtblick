@@ -62,6 +62,17 @@ it("uses relative fragment addressing and a contiguous private decode timeline",
   expect(view.getUint32(20)).toBe(0x02000000);
 });
 
+it("writes the live source cadence into the fragment sample duration", () => {
+  const duration = 40_000;
+  const moof = boxes(mediaSegment(key, 0, 1, duration))[0]!;
+  const traf = boxes(moof.data).find((box) => box.type === "traf")!;
+  const trun = boxes(traf.data).find((box) => box.type === "trun")!.data;
+  expect(new DataView(trun.buffer, trun.byteOffset).getUint32(12)).toBe(
+    duration,
+  );
+  expect(() => mediaSegment(key, 0, 1, 0)).toThrow(/timeline/);
+});
+
 it("accepts ordered P slices, including late slices in a 4K multi-slice frame", () => {
   // first_mb_in_slice=25200, slice_type=5 (P). A byte reader must not treat
   // repeated reads of a single zero byte as two emulation-prevention zeros.

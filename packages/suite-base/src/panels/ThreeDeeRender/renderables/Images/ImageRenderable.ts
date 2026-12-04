@@ -135,6 +135,12 @@ type PendingVideoDecode = {
   videoFrameType?: EncodedVideoFrame["type"];
 };
 
+type DecodeOptions = {
+  videoFrame?: boolean;
+  videoDecodeEpoch?: number;
+  videoFrameType?: EncodedVideoFrame["type"];
+};
+
 type PreparedIncomingVideoFrame = {
   preparedFrame: PreparedVideoFrame;
   messageTime: bigint;
@@ -256,6 +262,7 @@ export class ImageRenderable extends Renderable<ImageUserData> {
   // Used to gate the panel's frame barrier on a seek so the cursor parks until the seek frame
   // is actually decoded and painted, instead of resuming play before the image is ready.
   #activeVideoDecode: Promise<void> | undefined;
+  #liveResizeInFlight = false;
   #lastVideoPresentationTime = performance.now();
   #videoSeekInProgress = false;
   // Queue compaction invalidates the decoder's dependency state, but resetting WebCodecs while the
@@ -292,12 +299,23 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     return this.#disposed;
   }
 
+  #usesLiveMediaSource(): boolean {
+    return (
+      this.renderer.liveImageStream === true &&
+      this.videoPlayer instanceof MediaSourceVideoPlayer
+    );
+  }
+
   public setCanvasVisibility(visibility: CanvasVisibility): void {
     const visible = visibility === "visible";
     if (this.#canvasVisible === visible) {
       return;
     }
     this.#canvasVisible = visible;
+    if (!visible && this.#usesLiveMediaSource()) {
+      this.resetVideoForSeek();
+      this.#videoSeekInProgress = false;
+    }
     if (
       visible &&
       this.#pendingImageDecode != undefined &&
@@ -619,7 +637,7 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     this.#pendingImageDecode = undefined;
     this.videoPlayer?.resetForSeek();
     this.#waitingForVideoKeyframe = true;
-    this.#canReplayVideoGop = true;
+    this.#canReplayVideoGop = !this.#usesLiveMediaSource();
     this.#pendingVideoResetRequired = false;
     this.#pendingVideoDecodeQueue.clear();
     this.#lastQueuedVideoMessageTime = undefined;
@@ -676,44 +694,35 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     seq: number,
     resizeWidth?: number,
     onDecoded?: () => void,
-    options?: {
-      videoFrame?: boolean;
-      videoDecodeEpoch?: number;
-      videoFrameType?: EncodedVideoFrame["type"];
-    },
+    options?: DecodeOptions,
   ): Promise<void> {
     try {
-      const result = await this.decodeImage(image, resizeWidth, options?.videoFrameType);
-      if (this.isDisposed()) {
-        if (isClosableImage(result)) {
-          this.#releaseImage(result);
-        }
-        return;
-      }
-      if (
-        options?.videoDecodeEpoch != undefined &&
-        options.videoDecodeEpoch !== this.#videoDecodeEpoch
-      ) {
-        this.#discardSupersededResult(result);
-        return;
-      }
-      if (this.#displayedImageSequenceNumber > seq) {
-        this.#discardSupersededResult(result);
-        return;
-      }
-      const skipRender = options?.videoFrame === true && !this.#shouldPresentVideoFrame();
-      this.#displayedImageSequenceNumber = seq;
-      this.#replaceDecodedImage(result);
-      this.#textureNeedsUpdate = true;
-      if (!skipRender) {
-        this.update();
-      }
-      this.#showingErrorImage = false;
-
-      onDecoded?.();
-      this.removeError(DECODE_IMAGE_ERR_KEY);
-      if (!skipRender) {
-        this.renderer.queueAnimationFrame();
+      const result = await this.decodeImage(
+        image,
+        resizeWidth,
+        options?.videoFrameType,
+        options?.videoFrame === true &&
+          this.renderer.liveImageStream === true &&
+          (this.videoPlayer == undefined || this.#usesLiveMediaSource())
+          ? (frame) => {
+              void this.#presentLiveFrame(
+                frame,
+                seq,
+                resizeWidth,
+                onDecoded,
+                options.videoDecodeEpoch,
+              );
+            }
+          : undefined,
+      );
+      if (result != undefined) {
+        this.#presentDecodedImage(
+          result,
+          seq,
+          onDecoded,
+          options?.videoDecodeEpoch,
+          options?.videoFrame,
+        );
       }
     } catch (err) {
       if (this.isDisposed() || this.#displayedImageSequenceNumber > seq) {
@@ -737,7 +746,80 @@ export class ImageRenderable extends Renderable<ImageUserData> {
       ) {
         return;
       }
-      this.addError(DECODE_IMAGE_ERR_KEY, `Error decoding image: ${(err as Error).message}`);
+      this.addError(
+        DECODE_IMAGE_ERR_KEY,
+        `Error decoding image: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  async #presentLiveFrame(
+    frame: VideoFrame,
+    seq: number,
+    resizeWidth: number | undefined,
+    onDecoded: (() => void) | undefined,
+    epoch: number | undefined,
+  ): Promise<void> {
+    if (
+      !this.#canvasVisible ||
+      this.isDisposed() ||
+      epoch !== this.#videoDecodeEpoch
+    ) {
+      frame.close();
+      return;
+    }
+    let result: PresentableImage = frame;
+    try {
+      if (resizeWidth != undefined && frame.displayWidth > resizeWidth) {
+        if (this.#liveResizeInFlight) {
+          frame.close();
+          return;
+        }
+        this.#liveResizeInFlight = true;
+        try {
+          result = await createImageBitmapMaybeResized(frame, resizeWidth);
+        } finally {
+          this.#liveResizeInFlight = false;
+        }
+      }
+      this.#presentDecodedImage(result, seq, onDecoded, epoch);
+    } catch (error) {
+      this.#discardSupersededResult(result);
+      log.error(error);
+    } finally {
+      if (result !== frame) {
+        frame.close();
+      }
+    }
+  }
+
+  #presentDecodedImage(
+    image: PresentableImage,
+    seq: number,
+    onDecoded: (() => void) | undefined,
+    epoch: number | undefined,
+    batchVideo = false,
+  ): void {
+    if (
+      this.isDisposed() ||
+      (epoch != undefined && epoch !== this.#videoDecodeEpoch) ||
+      this.#displayedImageSequenceNumber > seq
+    ) {
+      this.#discardSupersededResult(image);
+      return;
+    }
+    const skipRender = batchVideo && !this.#shouldPresentVideoFrame();
+    this.#displayedImageSequenceNumber = seq;
+    this.#replaceDecodedImage(image);
+    this.#textureNeedsUpdate = true;
+    if (!skipRender) {
+      this.update();
+    }
+    this.#showingErrorImage = false;
+    onDecoded?.();
+    this.removeError(DECODE_IMAGE_ERR_KEY);
+    if (!skipRender) {
+      this.renderer.queueAnimationFrame();
     }
   }
 
@@ -779,7 +861,7 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     ) {
       this.videoPlayer?.resetForSeek();
       this.#waitingForVideoKeyframe = true;
-      this.#canReplayVideoGop = true;
+      this.#canReplayVideoGop = !this.#usesLiveMediaSource();
       this.#lastQueuedVideoMessageTime = messageTime;
       // Pre-seek leftovers in `#pendingVideoDecodeQueue` are dropped at enqueue time in
       // `setImage`; doing it again here would also wipe the GOP that `expandVideoSeekBackfill`
@@ -825,7 +907,10 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     preparedFrame: PreparedVideoFrame,
     timestampMicros: number,
   ): void {
-    if (!videoCodecNeedsKeyframeReplay(this.#codec)) {
+    if (
+      !videoCodecNeedsKeyframeReplay(this.#codec) ||
+      this.#usesLiveMediaSource()
+    ) {
       return;
     }
     const isRecoveryPoint =
@@ -989,7 +1074,8 @@ export class ImageRenderable extends Renderable<ImageUserData> {
     image: AnyImage,
     resizeWidth?: number,
     videoFrameType?: EncodedVideoFrame["type"],
-  ): Promise<PresentableImage> {
+    onLiveFrame?: (frame: VideoFrame) => void,
+  ): Promise<PresentableImage | undefined> {
     if ("format" in image) {
       if (this.#codec == undefined) {
         return await decodeCompressedImageToBitmap(image, resizeWidth);
@@ -1024,9 +1110,12 @@ export class ImageRenderable extends Renderable<ImageUserData> {
         }
 
         const videoPlayer = this.videoPlayer;
-        const { preparedFrame } = this.#prepareIncomingVideoFrame(frameMsg, videoFrameType);
+        const { preparedFrame, timestampMicros } =
+          this.#prepareIncomingVideoFrame(frameMsg, videoFrameType);
 
-        if (preparedFrame.status === PreparedVideoFrameStatus.UnsupportedBFrame) {
+        if (
+          preparedFrame.status === PreparedVideoFrameStatus.UnsupportedBFrame
+        ) {
           return (
             videoPlayer.lastImageBitmap ?? (await this.#keyframeWaitImage(videoPlayer, resizeWidth))
           );
@@ -1057,7 +1146,22 @@ export class ImageRenderable extends Renderable<ImageUserData> {
           }
         }
 
-        assert(this.#videoFirstMessageTime != undefined, "firstMessageTime must be set");
+        assert(
+          this.#videoFirstMessageTime != undefined,
+          "firstMessageTime must be set",
+        );
+
+        if (onLiveFrame && videoPlayer instanceof MediaSourceVideoPlayer) {
+          await videoPlayer.appendLive(
+            {
+              data: preparedFrame.data,
+              type: preparedFrame.type,
+              timestampMicros,
+            },
+            onLiveFrame,
+          );
+          return undefined;
+        }
 
         return await decodeCompressedVideoToBitmap(
           frameMsg,

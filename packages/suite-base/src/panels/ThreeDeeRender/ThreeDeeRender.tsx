@@ -299,6 +299,7 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
           canvas,
           config: configRef.current,
           interfaceMode,
+          liveImageStream: context.dataSourceIsLive,
           fetchAsset,
           sceneExtensionConfig: _.merge(
             {},
@@ -324,6 +325,7 @@ export function ThreeDeeRender(props: Readonly<ThreeDeeRenderProps>): React.JSX.
     customSceneExtensions,
     customCameraModels,
     interfaceMode,
+    context.dataSourceIsLive,
     fetchAsset,
     testOptions,
     displayTemporaryError,

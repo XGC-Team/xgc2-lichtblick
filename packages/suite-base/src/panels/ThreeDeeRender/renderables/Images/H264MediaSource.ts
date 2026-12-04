@@ -171,11 +171,14 @@ function readSliceType(nal: Uint8Array): number {
   return ue();
 }
 
-// A private contiguous decode timeline avoids MSE gaps on irregular ROS clocks.
-// The paused HTMLVideo decoder returns each frame with its original ROS timestamp.
-// There is no playback clock, interpolation, frame-rate conversion or B-frame reorder.
+// The private media timeline is contiguous. Callers retain the original frame timestamp.
 export const MEDIA_SOURCE_FRAME_DURATION_US = 33333;
-export function mediaSegment(frame: Uint8Array, ts: number, seq: number): Uint8Array<ArrayBuffer> {
+export function mediaSegment(
+  frame: Uint8Array,
+  ts: number,
+  seq: number,
+  duration = MEDIA_SOURCE_FRAME_DURATION_US,
+): Uint8Array<ArrayBuffer> {
   if (!H264.IsAnnexB(frame)) {
     throw Error("MSE H264 requires Annex-B access units");
   }
@@ -184,11 +187,13 @@ export function mediaSegment(frame: Uint8Array, ts: number, seq: number): Uint8A
     ts < 0 ||
     !Number.isSafeInteger(seq) ||
     seq < 1 ||
-    seq > 0xffffffff
+    seq > 0xffffffff ||
+    !Number.isSafeInteger(duration) ||
+    duration < 1 ||
+    duration > 0xffffffff
   ) {
     throw Error("Invalid MSE decode timeline");
   }
-  const duration = MEDIA_SOURCE_FRAME_DURATION_US;
   const key = H264.IsKeyframe(frame);
   const nals: Uint8Array[] = [];
   let sampleSize = 0;

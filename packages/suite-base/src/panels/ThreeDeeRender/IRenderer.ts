@@ -251,6 +251,7 @@ export class InstancedLineMaterial extends THREE.LineBasicMaterial {
 
 export interface IRenderer extends EventEmitter<RendererEvents> {
   readonly interfaceMode: InterfaceMode;
+  readonly liveImageStream?: boolean;
   readonly gl: THREE.WebGLRenderer;
   readonly testOptions: TestOptions;
   customCameraModels: CameraModelsMap;

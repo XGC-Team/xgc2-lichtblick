@@ -23,6 +23,17 @@ import { initSegment, mediaSegment, MEDIA_SOURCE_FRAME_DURATION_US } from "./H26
 const MAX_GOP_BYTES = 32 * 1024 * 1024;
 const MAX_GOP_FRAMES = 300;
 const DECODE_DEADLINE_MS = 5000;
+const LIVE_STARTUP_FRAMES = 3;
+const LIVE_TARGET_BUFFER_SECONDS = 0.1;
+const LIVE_MAX_BUFFER_SECONDS = 0.35;
+
+type LiveSample = {
+  start: number;
+  end: number;
+  timestamp: number;
+  keyframe: boolean;
+  present: (frame: VideoFrame) => void;
+};
 
 type MediaSourceConstructor = typeof MediaSource;
 function mediaSourceConstructor(): MediaSourceConstructor | undefined {
@@ -38,10 +49,8 @@ function equalBytes(a: Uint8Array | undefined, b: Uint8Array): boolean {
 }
 
 /** Native AVC decoder for HTTP origins where WebCodecs is unavailable.
- * The input contract is ordered Annex-B I/P access units with complete SPS/PPS at IDR.
- * A paused video seeks to the exact appended sample; a matching native video-frame
- * callback is the pixel barrier. Container time is private; output retains source time.
- * The renderer still owns backfill, presentation, overload recovery and AR geometry.
+ * Live input plays continuously; recorded input seeks to the exact requested sample.
+ * The private media timeline preserves each output frame's source timestamp.
  */
 export class MediaSourceVideoPlayer extends EventEmitter<VideoPlayerEventTypes> {
   readonly #mutex = new Mutex();
@@ -54,9 +63,13 @@ export class MediaSourceVideoPlayer extends EventEmitter<VideoPlayerEventTypes> 
   #controller = new AbortController();
   #epoch = 0;
   #sequence = 0;
+  #sampleEnd = 0;
   #gopBytes = 0;
   #gopFrames = 0;
   #lastTimestamp?: number;
+  #liveSamples: LiveSample[] = [];
+  #liveFrameCallback?: number;
+  #liveTrimBefore = 0;
   public lastVideoFrame?: VideoFrame;
   public lastImageBitmap?: ImageBitmap;
 
@@ -136,7 +149,122 @@ export class MediaSourceVideoPlayer extends EventEmitter<VideoPlayerEventTypes> 
     });
   }
 
-  async #decodeOne(input: EncodedVideoFrame): Promise<VideoFrame> {
+  /** Append input independently of presentation so a few samples can stay buffered. */
+  public async appendLive(
+    input: EncodedVideoFrame,
+    present: (frame: VideoFrame) => void,
+  ): Promise<void> {
+    const epoch = this.#epoch;
+    await this.#mutex.runExclusive(async () => {
+      if (epoch !== this.#epoch || this.#config == undefined) {
+        return;
+      }
+      try {
+        if (this.#liveSamples.length >= MAX_GOP_FRAMES) {
+          throw new Error("Native MediaSource stopped presenting live frames");
+        }
+        const interval =
+          input.timestampMicros -
+          (this.#lastTimestamp ?? input.timestampMicros);
+        // Use the source cadence. After an input gap, restart with one ordinary frame interval.
+        const duration =
+          interval > 0 && interval <= 1e6
+            ? interval
+            : MEDIA_SOURCE_FRAME_DURATION_US;
+        const { video, buffer } = await this.#appendSample(
+          input,
+          duration,
+          (start) => {
+            this.#liveSamples.push({
+              start,
+              end: start + duration,
+              timestamp: input.timestampMicros,
+              keyframe: input.type === "key",
+              present,
+            });
+          },
+        );
+
+        if (this.#sequence === LIVE_STARTUP_FRAMES) {
+          this.#watchLiveFrames(video, epoch);
+          void video
+            .play()
+            .catch((error: unknown) => this.#failLive(epoch, error));
+        } else if (
+          !video.paused &&
+          this.#sampleEnd / 1e6 - video.currentTime > LIVE_MAX_BUFFER_SECONDS
+        ) {
+          // A burst can put the playhead behind live video. Recover to one short buffer.
+          video.currentTime =
+            this.#sampleEnd / 1e6 - LIVE_TARGET_BUFFER_SECONDS;
+        }
+
+        if (this.#liveTrimBefore > 0) {
+          const cutoff = this.#liveTrimBefore;
+          this.#liveTrimBefore = 0;
+          await this.#wait(buffer, ["updateend"], () =>
+            buffer.remove(0, cutoff / 1e6),
+          );
+        }
+      } catch (cause) {
+        if (epoch !== this.#epoch) {
+          return;
+        }
+        throw this.#failLive(epoch, cause);
+      }
+    });
+  }
+
+  #failLive(epoch: number, cause: unknown): Error {
+    const error = cause instanceof Error ? cause : new Error(String(cause));
+    if (epoch === this.#epoch) {
+      this.resetForSeek();
+      this.emit("error", error);
+    }
+    return error;
+  }
+
+  #watchLiveFrames(video: HTMLVideoElement, epoch: number): void {
+    const present: VideoFrameRequestCallback = (_now, metadata) => {
+      if (this.#video !== video) {
+        return;
+      }
+      this.#liveFrameCallback = video.requestVideoFrameCallback(present);
+      const mediaTime = Math.round(metadata.mediaTime * 1e6);
+      let candidate = this.#liveSamples[0];
+      while (candidate && candidate.end <= mediaTime) {
+        this.#liveSamples.shift();
+        if (candidate.keyframe) {
+          this.#liveTrimBefore = candidate.start;
+        }
+        candidate = this.#liveSamples[0];
+      }
+      if (candidate && candidate.start <= mediaTime) {
+        this.#liveSamples.shift();
+        if (candidate.keyframe) {
+          this.#liveTrimBefore = candidate.start;
+        }
+        try {
+          candidate.present(
+            new VideoFrame(video, { timestamp: candidate.timestamp }),
+          );
+        } catch (error) {
+          this.#failLive(epoch, error);
+        }
+      }
+    };
+    this.#liveFrameCallback = video.requestVideoFrameCallback(present);
+  }
+
+  async #appendSample(
+    input: EncodedVideoFrame,
+    duration: number,
+    onAppend?: (sampleTime: number) => void,
+  ): Promise<{
+    sampleTime: number;
+    buffer: SourceBuffer;
+    video: HTMLVideoElement;
+  }> {
     const signal = this.#controller.signal;
     if (
       !Number.isSafeInteger(input.timestampMicros) ||
@@ -164,14 +292,36 @@ export class MediaSourceVideoPlayer extends EventEmitter<VideoPlayerEventTypes> 
       this.#gopBytes + input.data.byteLength > MAX_GOP_BYTES ||
       this.#gopFrames >= MAX_GOP_FRAMES
     ) {
-      throw new Error("MSE H264 GOP exceeded its byte/frame budget; a new IDR is required");
+      throw new Error(
+        "MSE H264 GOP exceeded its byte/frame budget; a new IDR is required",
+      );
     }
-    const sampleTime = this.#sequence * MEDIA_SOURCE_FRAME_DURATION_US;
-    const bytes = mediaSegment(input.data, sampleTime, this.#sequence + 1);
+    const sampleTime = this.#sampleEnd;
+    const bytes = mediaSegment(
+      input.data,
+      sampleTime,
+      this.#sequence + 1,
+      duration,
+    );
     await this.#wait(buffer, ["updateend"], () => {
+      onAppend?.(sampleTime);
       buffer.appendBuffer(bytes);
     });
     signal.throwIfAborted();
+    this.#sequence++;
+    this.#sampleEnd = sampleTime + duration;
+    this.#gopBytes += input.data.byteLength;
+    this.#gopFrames++;
+    this.#lastTimestamp = input.timestampMicros;
+    return { sampleTime, buffer, video };
+  }
+
+  async #decodeOne(input: EncodedVideoFrame): Promise<VideoFrame> {
+    const signal = this.#controller.signal;
+    const { sampleTime, buffer, video } = await this.#appendSample(
+      input,
+      MEDIA_SOURCE_FRAME_DURATION_US,
+    );
     await this.#seekFrame(video, sampleTime);
     signal.throwIfAborted();
     const frame = new VideoFrame(video, { timestamp: input.timestampMicros });
@@ -185,10 +335,6 @@ export class MediaSourceVideoPlayer extends EventEmitter<VideoPlayerEventTypes> 
       signal.throwIfAborted();
       this.lastVideoFrame?.close();
       this.lastVideoFrame = frame.clone();
-      this.#sequence++;
-      this.#gopBytes += input.data.byteLength;
-      this.#gopFrames++;
-      this.#lastTimestamp = input.timestampMicros;
       return frame;
     } catch (error) {
       frame.close();
@@ -340,6 +486,12 @@ export class MediaSourceVideoPlayer extends EventEmitter<VideoPlayerEventTypes> 
   }
 
   #releaseMedia(): void {
+    if (this.#liveFrameCallback != undefined) {
+      this.#video?.cancelVideoFrameCallback(this.#liveFrameCallback);
+      this.#liveFrameCallback = undefined;
+    }
+    this.#liveSamples.length = 0;
+    this.#liveTrimBefore = 0;
     if (this.#source?.readyState === "open" && this.#buffer) {
       try {
         if (this.#buffer.updating) {
@@ -362,6 +514,7 @@ export class MediaSourceVideoPlayer extends EventEmitter<VideoPlayerEventTypes> 
     this.#url = undefined;
     this.#initialization = undefined;
     this.#sequence = 0;
+    this.#sampleEnd = 0;
     this.#gopBytes = 0;
     this.#gopFrames = 0;
   }
